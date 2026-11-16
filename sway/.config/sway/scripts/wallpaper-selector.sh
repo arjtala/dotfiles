@@ -9,9 +9,9 @@ ROFI_THEME="$HOME/.config/rofi/wallpaper-selector.rasi"
 # WALLPAPER_DIR="$HOME/Pictures/Wallpapers/beautiful-wallpapers"
 WALLPAPER_DIR="$HOME/.wallpapers"
 
-# Retrieve image files (including subdirectories)
+# Follow the stowed directory, but omit aliases such as inuse.png itself.
 mapfile -d '' -t PICS < <(
-	find "$WALLPAPER_DIR" -type f \
+	find -H "$WALLPAPER_DIR" -type f \
 		\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' \) \
 		-print0
 )

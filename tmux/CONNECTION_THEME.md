@@ -19,3 +19,12 @@ During the 2026-10-23 stall investigation, tmux command responses stayed below
 5 ms across 120 samples; no timeouts or host CPU/memory pressure were observed.
 The user reported no recurrence after the changes. This does not establish the
 original freeze's cause. No server restart or pane termination was required.
+
+On 2026-11-13, the 3.7c server stopped answering commands while a debugger
+backtrace showed `grid_get_cell -> tty_draw_line -> screen_redraw_screen`.
+This matches upstream issue https://github.com/tmux/tmux/issues/5664: a narrower
+client can trigger unsigned width underflow when drawing pane border titles.
+The main config disables `pane-border-status` on 3.7 as a workaround; 3.8 and
+other versions retain the titles. Disabling titles does not change cached labels.
+After applying the workaround live, all five panes remained running and 20 of
+20 command probes succeeded in 1.1–2.1 ms. The saved config passed `source-file -n`.

@@ -19,6 +19,7 @@ ROLES=(strong_primary primary light_primary secondary prefix fg
        core mantle surface visual red orange yellow green teal blue indigo)
 
 tmux info &>/dev/null || { echo "tmux is not running" >&2; exit 1; }
+session=${2:-$(tmux display-message -p '#{session_id}')}
 
 themes() {
   for f in "$THEMES"/*.conf; do basename "$f" .conf; done
@@ -41,7 +42,11 @@ show() {
   clear_palette
   tmux source-file "$THEMES/$name.conf"
   tmux source-file "$REPO/tmux/.config/tmux/palette-style.conf"
-  # Keep local/SSH cues when previewing a different shared palette.
+  # Explicit palette choices take precedence over the session's SSH background.
+  local bg fg
+  bg=$(tmux show -gqv @thm_mantle)
+  fg=$(tmux show -gqv @thm_primary)
+  tmux set-option -t "$session" @connection_palette_override "$bg|$fg"
   tmux source-file "$REPO/tmux/.config/tmux/connection-theme.conf"
   tmux set -g @theme_preview "$name"
   if [[ ${PICKING:-0} != 1 ]]; then
@@ -72,8 +77,13 @@ appearance() {
 
 picker_cleanup() {
   local scope line option
-  trap - EXIT HUP INT TERM RETURN
+  trap - EXIT HUP INT TERM
   if [[ $accepted != 1 ]]; then
+    if [[ -n $previous_override ]]; then
+      tmux set-option -t "$session" @connection_palette_override "$previous_override"
+    else
+      tmux set-option -ut "$session" @connection_palette_override
+    fi
     for scope in -g -gw; do
       # Remove options introduced by a preview, then restore the saved values.
       while IFS= read -r line; do
@@ -82,6 +92,7 @@ picker_cleanup() {
       done < <(appearance "$scope")
     done
     tmux source-file "$snapshot"
+    "$REPO/tmux/.config/tmux/tmux-client-context"
   fi
   rm -f "$snapshot"
   printf '\033[0m\033[?25h'
@@ -89,7 +100,8 @@ picker_cleanup() {
 
 picker() {
   local list here selected=0 top=0 rows height width key tail i scope
-  local snapshot accepted=0 PICKING=1 esc_wait=0.1
+  local PICKING=1 esc_wait=0.1
+  accepted=0
   [[ -t 0 && -t 1 ]] || { echo "The picker needs a terminal" >&2; return 1; }
   # How long to wait after Escape for the rest of an arrow key.  macOS's
   # bash 3.2 rejects fractional timeouts, which read as a lone Escape and
@@ -101,6 +113,7 @@ picker() {
   for i in "${!list[@]}"; do
     [[ ${list[$i]} != "$here" ]] || selected=$i
   done
+  previous_override=$(tmux show-options -qv -t "$session" @connection_palette_override)
   snapshot=$(mktemp "${TMPDIR:-/tmp}/tmux-theme.XXXXXXXX")
   for scope in -g -gw; do
     # show-options leaves bare hex colors unquoted; quote them so tmux
@@ -109,7 +122,6 @@ picker() {
       sed "s/^/set-option $scope /" >> "$snapshot"
   done
   trap picker_cleanup EXIT
-  trap 'picker_cleanup; trap - RETURN' RETURN
   trap 'exit 130' INT
   trap 'exit 143' HUP TERM
   printf '\033[?25l'
@@ -159,13 +171,16 @@ case "${1:-}" in
     [[ -n "$here" ]] || echo "(showing .tmux.conf's own theme)"
     ;;
   pick)
-    printf -v picker_command '%q --picker' "$REPO/scripts/tmux-theme-preview"
-    tmux display-popup -E -w 52 -h 22 -T 'Theme preview' "$picker_command"
+    printf -v picker_command '%q --picker %q' "$REPO/scripts/tmux-theme-preview" "$session"
+    popup_options=(-E -w 52 -h 22 -T 'Theme preview')
+    if [[ -n ${3:-} ]]; then popup_options+=(-c "$3"); fi
+    tmux display-popup "${popup_options[@]}" "$picker_command"
     ;;
   --picker) picker ;;
   next) step 1 ;;
   prev) step -1 ;;
   reset)
+    tmux set-option -ut "$session" @connection_palette_override
     clear_palette
     tmux set -gu window-style
     tmux set -gu window-active-style

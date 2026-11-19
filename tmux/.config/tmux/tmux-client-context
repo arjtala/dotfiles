@@ -23,7 +23,7 @@ try:
         if result.returncode and not (optional and result.returncode == 1):
             result.check_returncode()
         return result.stdout.strip()
-    result=tm('list-clients','-F','#{client_pid}\t#{client_session}')
+    result=tm('list-clients','-F','#{client_pid}\t#{session_id}')
     remote_sessions=set()
     pids=[]
     for row in result.splitlines():
@@ -36,17 +36,27 @@ try:
         tm('set-option','-gq','@ssh_client_pids',cached)
     local_bg=tm('show-option','-gqv','@thm_mantle') or '#1b2a1e'
     local_fg=tm('show-option','-gqv','@thm_primary') or '#c5a96e'
+    overrides={}
+    for row in tm('list-sessions','-F','#{session_id}|#{@connection_palette_override}').splitlines():
+        session,_,palette=row.partition('|')
+        if re.fullmatch(r'#[0-9a-fA-F]{6}\|#[0-9a-fA-F]{6}',palette):
+            overrides[session]=palette.split('|')
     windows={}
-    for row in tm('list-windows','-a','-F','#{session_name}\t#{window_id}').splitlines():
+    for row in tm('list-windows','-a','-F','#{session_id}\t#{window_id}').splitlines():
         session,window=row.split('\t',1)
-        windows[window]=windows.get(window,False) or session in remote_sessions
+        windows.setdefault(window,set()).add(session)
     # Window and pane styles are window-scoped, unlike status formats. Paint
     # them literally; they have no dependable client_pid when tmux draws panes.
-    # If a window is shared, an attached SSH viewer takes precedence.
-    for window,is_remote in windows.items():
+    # Linked windows share a style. If both sessions chose an override, use
+    # the first session ID so the result doesn't depend on hook order.
+    for window,sessions in windows.items():
+        override=next((overrides[s] for s in sorted(sessions) if s in overrides),None)
+        is_remote=override is None and bool(sessions & remote_sessions)
         bg,fg=('#32302f','#a89984') if is_remote else (local_bg,local_fg)
-        signature=bg+'|'+fg
-        if tm('show-window-option','-qv','-t',window,'@connection_window_style',optional=True) == signature:
+        if override is not None:
+            bg,fg=override
+        signature=f'{bg}|{fg}|{is_remote}'
+        if tm('show-options','-wqv','-t',window,'@connection_window_style',optional=True) == signature:
             continue
         for option,value in [('window-style','bg='+bg),('window-active-style','bg='+bg),
                              ('pane-active-border-style','bg='+bg+',fg='+fg),

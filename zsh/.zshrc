@@ -100,12 +100,10 @@ setopt APPEND_HISTORY SHARE_HISTORY EXTENDED_HISTORY HIST_IGNORE_DUPS
 export LC_ALL=en_US.UTF-8
 export LANG=en_US.UTF-8
 
-# Preferred editor for local and remote sessions
-# if [[ -n $SSH_CONNECTION ]]; then
-#   export EDITOR='vim'
-# else
-#   export EDITOR='mvim'
-# fi
+# Open a terminal Emacs client on hosts where it is installed.
+if command -v emacsclient >/dev/null 2>&1; then
+  export VISUAL='emacsclient -t'
+fi
 
 # Compilation flags
 # export ARCHFLAGS="-arch x86_64"

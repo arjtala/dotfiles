@@ -13,7 +13,11 @@ its status label remains specific to each client.
 The helper runs in the background on attach, detach, focus, session changes and
 window creation. Cached identities/styles avoid repeated writes. Status formats
 run no shell commands, refresh every 15 seconds, and use a minute-resolution clock.
-Theme previews preserve the connection cues.
+The theme picker overrides the pane background for the invoking session,
+including SSH windows. Enter keeps the choice for the session, Escape restores
+the previous choice, and `tmux-theme-preview reset` clears the override. The
+status bar still identifies SSH clients. Linked windows share one style. If
+both sessions choose an override, the first session ID takes precedence.
 
 During the 2026-10-23 stall investigation, tmux command responses stayed below
 5 ms across 120 samples; no timeouts or host CPU/memory pressure were observed.

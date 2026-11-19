@@ -105,6 +105,7 @@ tsu-off() {
 }
 
 tssh() {
+    local -x TERM=xterm-256color  # SSH advertises this TERM for the remote PTY.
     if ! _tsu_running && _tsu_system; then
         ssh "$@"  # the system tailscaled routes it
     else

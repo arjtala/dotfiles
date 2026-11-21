@@ -5,8 +5,8 @@ runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$UID}"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sway"
 pidf="$runtime_dir/idle_script.pid"
 logf="$state_dir/swayidle.log"
-LOCK_TIMEOUT=$((5 * 60))
-DPMS_TIMEOUT=$((10 * 60))
+LOCK_TIMEOUT=$((30 * 60))
+DPMS_TIMEOUT=$((30 * 60))
 
 mkdir -p "$state_dir"
 touch "$logf"

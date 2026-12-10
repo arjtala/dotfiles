@@ -326,7 +326,7 @@ const clearEnv = () => ["PI_SUMMARY_MAX", "PI_SUMMARY_FAIL", "PI_SUMMARY_MODEL",
 		clearEnv();
 		const stream = mkStream(() => ({ role: "assistant", content: [], stopReason: "stop" }));
 		const r = await run(mkCtx(stream, { model: MODEL }), mkEvent({ messagesToSummarize: [{ role: "user", content: "hi" }] }));
-		check("cancel mode on failure → { cancel: true } + warning", isCancel(r) && NOTIFIES[0].includes("kept existing context"));
+		check("cancel mode on failure → { cancel: true } + warning", isCancel(r) && NOTIFIES[0].includes("kept existing context") && NOTIFIES[0].includes("/new"));
 	}
 
 	// ---- ceiling clamping ----

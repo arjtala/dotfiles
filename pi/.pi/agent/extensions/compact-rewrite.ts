@@ -274,7 +274,7 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(
 					mode === "fallback"
 						? `compact-rewrite: ${reason}; using default compaction (no word limit).`
-						: `compact-rewrite: ${reason}; kept existing context.`,
+						: `compact-rewrite: ${reason}; kept existing context. For a fresh context, use /new and restate the current question.`,
 					"warning",
 				);
 			} catch {

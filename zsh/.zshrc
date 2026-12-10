@@ -100,8 +100,11 @@ setopt APPEND_HISTORY SHARE_HISTORY EXTENDED_HISTORY HIST_IGNORE_DUPS
 export LC_ALL=en_US.UTF-8
 export LANG=en_US.UTF-8
 
-# Open a terminal Emacs client on hosts where it is installed.
-if command -v emacsclient >/dev/null 2>&1; then
+# Open a terminal Emacs client unless an outer Emacs shell (e.g. Ghostel)
+# already exported a server socket editor.
+if [[ "${EDITOR:-}" == *emacsclient*--socket-name=* || -n "${EMACS_SERVER_FILE:-}" ]]; then
+  export VISUAL="$EDITOR"
+elif [[ -z "${VISUAL:-}" ]] && command -v emacsclient >/dev/null 2>&1; then
   export VISUAL='emacsclient -t'
 fi
 

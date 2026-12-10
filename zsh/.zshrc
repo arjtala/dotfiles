@@ -100,6 +100,13 @@ setopt APPEND_HISTORY SHARE_HISTORY EXTENDED_HISTORY HIST_IGNORE_DUPS
 export LC_ALL=en_US.UTF-8
 export LANG=en_US.UTF-8
 
+# A tmux server started from a session without a login (e.g. Tailscale SSH)
+# has no XDG_RUNTIME_DIR, and every pane inherits that. emacsclient then looks
+# for the daemon's socket under /tmp instead of /run/user/$UID/emacs and exits 1.
+if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/$UID" && -O "/run/user/$UID" ]]; then
+  export XDG_RUNTIME_DIR="/run/user/$UID"
+fi
+
 # Open a terminal Emacs client unless an outer Emacs shell (e.g. Ghostel)
 # already exported a server socket editor.
 if [[ "${EDITOR:-}" == *emacsclient*--socket-name=* || -n "${EMACS_SERVER_FILE:-}" ]]; then

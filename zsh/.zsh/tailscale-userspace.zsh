@@ -6,6 +6,9 @@
 #   tsu-on         route this terminal's proxy-aware tools through it (ALL_PROXY, HTTP(S)_PROXY)
 #   tsu-off        put this terminal's previous proxy settings back
 #   tssh HOST ...  ssh to a tailnet host through it (`tailscale nc`, so the netcat flavour doesn't matter)
+#   tmosh HOST [-- CMD]  mosh to a tailnet host. Userspace mode carries TCP only, so mosh's UDP goes over
+#                  the LAN instead: SSH still uses the tailnet, and the host's own private address on this
+#                  network carries the session. Away from that LAN it says so; use tssh there.
 #   tsu-stop       stop the daemon
 #
 # macOS: Homebrew's tailscale, by full path, never the GUI app's /usr/local/bin/tailscale wrapper.
@@ -111,4 +114,45 @@ tssh() {
     else
         ssh -o ProxyCommand="'$_TSU_CLI' --socket='$_TSU_SOCK' nc %h %p" "$@"
     fi
+}
+
+# The host's private IPv4 addresses that this machine reaches without a router, one per line.
+_tsu_lan_addrs() {
+    local a
+    for a in $(tssh -o BatchMode=yes -o ConnectTimeout=10 "$1" \
+            'hostname -I 2>/dev/null || ifconfig 2>/dev/null | awk "/inet /{print \$2}"' 2>/dev/null); do
+        [[ "$a" =~ '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$' ]] || continue
+        if [[ "$OSTYPE" == darwin* ]]; then
+            route -n get "$a" 2>/dev/null | grep -q 'gateway:' && continue
+        else
+            ip -4 route get "$a" 2>/dev/null | grep -q ' via ' && continue
+        fi
+        print -r -- "$a"
+    done
+}
+
+tmosh() {
+    if ! _tsu_running; then
+        mosh "$@"  # the system tailscaled (or the plain network) carries UDP as it is
+        return
+    fi
+    local host="$1"; shift
+    if [[ -z "$host" ]]; then
+        echo "usage: tmosh HOST [-- COMMAND]" >&2
+        return 2
+    fi
+    local cfg user target lan
+    cfg="$(ssh -G "$host" </dev/null 2>/dev/null)" || { echo "tmosh: ssh -G $host failed" >&2; return 1; }
+    user="${${(@M)${(@f)cfg}:#user *}#user }"
+    target="${${(@M)${(@f)cfg}:#hostname *}#hostname }"
+    lan="$(_tsu_lan_addrs "$host" | head -n 1)"
+    if [[ -z "$lan" ]]; then
+        echo "tmosh: $host has no address on this LAN, and userspace Tailscale can't carry mosh's UDP; use tssh" >&2
+        return 1
+    fi
+    # SSH (to start mosh-server) goes over the tailnet to $target, checked against $target's host key;
+    # mosh-server listens on every address and the session runs over $lan.
+    mosh --experimental-remote-ip=local --bind-server=any \
+        --ssh="ssh -o User=$user -o HostKeyAlias=$target -o ProxyCommand='$_TSU_CLI --socket=$_TSU_SOCK nc $target %p'" \
+        "$lan" "$@"
 }

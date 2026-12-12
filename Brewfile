@@ -42,6 +42,7 @@ brew "fd"
 brew "bat"
 brew "eza"
 brew "jq"
+brew "mosh"
 brew "git"
 brew "gh"
 

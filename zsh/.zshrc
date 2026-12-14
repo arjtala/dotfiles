@@ -115,10 +115,12 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/$UID" && -O "/run/user/$UID" ]]
   export XDG_RUNTIME_DIR="/run/user/$UID"
 fi
 
-# Open a terminal Emacs client unless an outer Emacs shell (e.g. Ghostel)
-# already exported a server socket editor.
-if [[ "${EDITOR:-}" == *emacsclient*--socket-name=* || -n "${EMACS_SERVER_FILE:-}" ]]; then
-  export VISUAL="$EDITOR"
+# Edit in the outer Emacs when this terminal is a Ghostel buffer (directly or
+# via the tmux client showing this pane), else in an `emacsclient -t' frame.
+# The script decides per call; inherited variables go stale in tmux panes.
+if command -v emacsclient >/dev/null 2>&1 && [[ -x ~/.config/emacs/scripts/ghostel-editor ]]; then
+  export VISUAL=~/.config/emacs/scripts/ghostel-editor
+  [[ -z "${EDITOR:-}" || "$EDITOR" == *emacsclient* ]] && export EDITOR="$VISUAL"
 elif [[ -z "${VISUAL:-}" ]] && command -v emacsclient >/dev/null 2>&1; then
   export VISUAL='emacsclient -t'
 fi
@@ -134,7 +136,6 @@ fi
 # Example aliases
 # alias zshconfig="mate ~/.zshrc"
 # alias ohmyzsh="mate ~/.oh-my-zsh"
-# source $HOME/.purepower
 # POWERLEVEL10k_MODE='nerdfont-complete'
 # POWERLEVEL10k_LEFT_PROMPT_ELEMENTS=(dir vcs status ssh)
 # POWERLEVEL9K_LEFT_PROMPT_ELEMENTS=(dir vcs status ssh)

@@ -879,15 +879,12 @@ def logi_debug():
             request = hidpp_short(slot, 0x00, 0x00, HIDPP_SEQ, [0x00, 0x00, 0x55])
             wrc = backend.write(device, HIDPP_REPORT_SHORT, request)
             frc = backend.write_feature(device, HIDPP_REPORT_SHORT, request) if wrc != 0 else 0
-            used = 'feature' if wrc != 0 and frc == 0 else 'output'
-            print(f'  slot {slot}: write output=0x{wrc & 0xFFFFFFFF:08x} feature=0x{frc & 0xFFFFFFFF:08x}', end='')
-            if (wrc != 0 and frc != 0):
-                print(' (write failed on both report types)')
+            zrc = backend.write_feature(device, 0, request) if wrc != 0 and frc != 0 else 0
+            print(f'  slot {slot}: output=0x{wrc & 0xFFFFFFFF:08x} feature=0x{frc & 0xFFFFFFFF:08x} id0=0x{zrc & 0xFFFFFFFF:08x}', end='')
+            if wrc != 0 and frc != 0 and zrc != 0:
+                print(' (write failed on all three forms)')
                 return
-            if wrc == 0 and frc != 0:
-                # output worked; retry as feature too, since the receiver may want it
-                frc = 0
-            write = backend.write_feature if used == 'feature' else backend.write
+            used = 'feature' if wrc != 0 and frc == 0 else ('id0' if zrc == 0 and wrc != 0 and frc != 0 else 'output')
             deadline = time.monotonic() + 0.8
             seen = []
             while time.monotonic() < deadline:

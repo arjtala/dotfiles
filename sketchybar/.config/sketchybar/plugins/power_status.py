@@ -548,6 +548,7 @@ HIDPP_REPORT_SHORT = 0x10
 HIDPP_REPORT_LONG = 0x11
 HIDPP_REPORT_TYPE_INPUT = 0
 HIDPP_REPORT_TYPE_OUTPUT = 1
+HIDPP_REPORT_TYPE_FEATURE = 2
 HIDPP_SEQ = 0x0A  # our marker nibble; responses echo it back
 FEAT_BATTERY_LEVEL_1000 = 0x1000  # BatteryUnifiedLevelStatus (MX Ergo and most 2.0 devices)
 FEAT_BATTERY_UNIFIED_1004 = 0x1004  # UnifiedBattery (newer Bolt devices)
@@ -644,10 +645,29 @@ class _LogiIOKit:
         return int(self.iokit.IOHIDDeviceOpen(device, 0))
 
     def write(self, device, report_id, frame):
-        # IOHIDDeviceSetReport takes the payload without the report-ID byte
-        payload = bytes(frame[1:] if frame and frame[0] == report_id else frame)
-        return int(self.iokit.IOHIDDeviceSetReport(
+        """Write an HID++ short/long frame, trying Output then Feature reports.
+        IOHIDDeviceSetReport takes the payload without the report-ID byte. Logitech's
+        vendor interface declares the HID++ channel as feature reports on some
+        receivers, and SetReport with the wrong direction fails with
+        kIOHIDErrorGeneral (0xe0005000)."""
+        payload = self._payload(report_id, frame)
+        rc = int(self.iokit.IOHIDDeviceSetReport(
             device, HIDPP_REPORT_TYPE_OUTPUT, report_id, payload, len(payload)))
+        if rc != 0:
+            payload = self._payload(report_id, frame)
+            rc = int(self.iokit.IOHIDDeviceSetReport(
+                device, HIDPP_REPORT_TYPE_FEATURE, report_id, payload, len(payload)))
+        return rc
+
+    @staticmethod
+    def _payload(report_id, frame):
+        return bytes(frame[1:] if frame and frame[0] == report_id else frame)
+
+    def write_feature(self, device, report_id, frame):
+        """Explicit Feature-report write, for debug output."""
+        payload = self._payload(report_id, frame)
+        return int(self.iokit.IOHIDDeviceSetReport(
+            device, HIDPP_REPORT_TYPE_FEATURE, report_id, payload, len(payload)))
 
     def read(self, device, report_id, timeout_ms=300):
         buf = (ctypes.c_uint8 * 32)()
@@ -858,10 +878,16 @@ def logi_debug():
         def probe_slot(slot):
             request = hidpp_short(slot, 0x00, 0x00, HIDPP_SEQ, [0x00, 0x00, 0x55])
             wrc = backend.write(device, HIDPP_REPORT_SHORT, request)
-            print(f'  slot {slot}: write rc=0x{wrc & 0xFFFFFFFF:08x}', end='')
-            if wrc != 0:
-                print(' (write failed -- seized by Logi Options+ agent? quit it and retry)')
+            frc = backend.write_feature(device, HIDPP_REPORT_SHORT, request) if wrc != 0 else 0
+            used = 'feature' if wrc != 0 and frc == 0 else 'output'
+            print(f'  slot {slot}: write output=0x{wrc & 0xFFFFFFFF:08x} feature=0x{frc & 0xFFFFFFFF:08x}', end='')
+            if (wrc != 0 and frc != 0):
+                print(' (write failed on both report types)')
                 return
+            if wrc == 0 and frc != 0:
+                # output worked; retry as feature too, since the receiver may want it
+                frc = 0
+            write = backend.write_feature if used == 'feature' else backend.write
             deadline = time.monotonic() + 0.8
             seen = []
             while time.monotonic() < deadline:
@@ -872,7 +898,7 @@ def logi_debug():
                 parsed = parse_hidpp_frame(frame)
                 if parsed and parsed['dev'] == slot and parsed['feat'] == 0x00 and \
                         parsed['sub'] == 0x00 and parsed['seq'] == HIDPP_SEQ and not parsed['error']:
-                    print(' ping OK')
+                    print(f' ping OK ({used})')
                     return
             print(f' no answer' + (f' (raw frames: {seen})' if seen else ''))
 

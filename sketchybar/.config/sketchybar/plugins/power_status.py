@@ -18,8 +18,11 @@ Discovers:
 Compatible with Python 3.9+ (macOS system python3) with no third-party dependencies.
 """
 import collections
+import contextlib
 import ctypes
 import ctypes.util
+import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
@@ -546,10 +549,14 @@ def parse_linux_upower(text):
 #   - Answers arrive on their own as Input reports 0x10/0x11 (devices answer short
 #     requests with long reports), so an input-report callback collects them while
 #     the run loop is pumped; GetReport cannot read them.
+#   - Every process with the receiver open sees every answer, and some answers
+#     (IRoot.GetFeature, register errors) do not say which request they answer. So
+#     requests rotate their software ID, stale input is drained before each write,
+#     and our own runs (the bar's refresh, a click, a terminal) take turns on a lock.
 #   - The receiver answers its 0xB5 registers (paired devices, their names) itself.
 #   - An idle device drops its radio link, and the receiver then answers every
 #     request for it with error 0x09. Its last reading is kept in LOGI_CACHE and
-#     shown, marked asleep, until it can be read again.
+#     shown with its age until it can be read again.
 
 LOGITECH_VENDOR_ID = 0x046D
 LOGI_UNIFYING_PIDS = (0xC52B, 0xC532)
@@ -557,12 +564,14 @@ LOGI_BOLT_PIDS = (0xC548,)
 LOGI_RECEIVER_PIDS = LOGI_UNIFYING_PIDS + LOGI_BOLT_PIDS
 LOGI_SLOTS = range(1, 7)
 LOGI_CACHE = Path.home() / '.cache' / 'sketchybar' / 'logitech-batteries.json'
-LOGI_REFRESH_SECONDS = 300
+LOGI_REFRESH_SECONDS = 120       # the bar's routine refresh queries the receivers at most this often
+LOGI_LOCK_WAIT = 3.0             # seconds a popup waits while another run talks to the receivers
+HIDPP_TIMEOUT_MS = 1000          # for an answer, from a device or the receiver
 HIDPP_USAGE_PAGE = 0xFF00
 HIDPP_SHORT = 0x10               # report ID of 7-byte messages
 HIDPP_LONG = 0x11                # report ID of 20-byte messages
 HIDPP_RECEIVER = 0xFF            # device index of the receiver itself
-HIDPP_SW_ID = 0x0A               # our software-ID nibble; answers echo it
+HIDPP_SW_ID = 0x0A               # default software-ID nibble; answers echo it
 HIDPP10_ERROR = 0x8F             # error answer from the receiver (HID++ 1.0)
 HIDPP20_ERROR = 0xFF             # error answer from a device (HID++ 2.0)
 HIDPP10_GET_LONG_REGISTER = 0x83
@@ -576,8 +585,22 @@ DEVICE_KIND_CATEGORY = {0x01: 'keyboard', 0x02: 'mouse', 0x03: 'keyboard', 0x08:
 _IOHID_REPORT_TYPE_OUTPUT = 1
 _KCFNUMBER_INT = 9               # kCFNumberIntType
 _KCFRUNLOOP_RUN_FINISHED = 1     # the run loop had nothing to wait on
+_KCFRUNLOOP_RUN_HANDLED_SOURCE = 4
 _REPORT_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
                                     ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_long)
+
+_SW_ID_RING = list(range(0x2, 0x10))  # 0 marks device notifications; Solaar also uses 2..15
+_sw_ids = itertools.cycle(_SW_ID_RING[os.getpid() % 14:] + _SW_ID_RING[:os.getpid() % 14])
+
+
+def next_sw_id():
+    """The next software ID, rotating over 0x2..0xF from a per-process start, so a late
+    answer, or another process's, does not pass for the answer to a later request."""
+    return next(_sw_ids)
+
+
+class LogiReceiverError(Exception):
+    """The receiver stopped answering (wedged, busy or unplugged)."""
 
 
 class _LogiIOKit:
@@ -621,6 +644,7 @@ class _LogiIOKit:
         self._callback = _REPORT_CALLBACK(self._on_report)  # must outlive its registration
         self._buffers = {}
         self._reports = collections.deque()
+        self.last_write_rc = 0
 
     def _on_report(self, context, result, sender, report_type, report_id, report, length):
         if result == 0 and report and length > 0:
@@ -678,8 +702,9 @@ class _LogiIOKit:
     def write(self, device, frame):
         """Send FRAME, report-ID byte first, as an Output report; return the IOReturn (0 = success)."""
         frame = bytes(frame)
-        return int(self.iokit.IOHIDDeviceSetReport(
+        self.last_write_rc = int(self.iokit.IOHIDDeviceSetReport(
             device, _IOHID_REPORT_TYPE_OUTPUT, frame[0], frame, len(frame)))
+        return self.last_write_rc
 
     def read(self, device, timeout_ms):
         """Return the open receiver's next Input report (report-ID byte first), or b'' after TIMEOUT_MS."""
@@ -690,6 +715,13 @@ class _LogiIOKit:
                     self.mode, remaining, True) == _KCFRUNLOOP_RUN_FINISHED:
                 return b''
         return self._reports.popleft()
+
+    def drain(self, device):
+        """Drop the Input reports received so far, such as late answers to earlier requests."""
+        for _ in range(64):
+            if self.cf.CFRunLoopRunInMode(self.mode, 0.0, True) != _KCFRUNLOOP_RUN_HANDLED_SOURCE:
+                break
+        self._reports.clear()
 
     def close(self, device):
         buffer = self._buffers.pop(device, None)
@@ -739,10 +771,13 @@ def hidpp_answers(frame, request):
     return frame['error'] or request[2] != HIDPP10_GET_LONG_REGISTER or frame['params'][:1] == request[4:5]
 
 
-def hidpp_request(hid, device, request, timeout_ms=500):
+def hidpp_request(hid, device, request, timeout_ms=None):
     """Write REQUEST and return the parsed answer (possibly an error answer), or None
-    when the write fails or nothing answers within TIMEOUT_MS. Other traffic, such as
+    when the write fails or nothing answers within TIMEOUT_MS (HIDPP_TIMEOUT_MS).
+    Input received before the write is dropped first; other traffic, such as
     connection notifications, is skipped."""
+    timeout_ms = HIDPP_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    hid.drain(device)
     if hid.write(device, request) != 0:
         return None
     deadline = time.monotonic() + timeout_ms / 1000.0
@@ -844,6 +879,18 @@ def logi_cache_key(product_id, pairing):
     return f"{product_id:04x}-{pairing['slot']}-{pairing['wpid']:04x}"
 
 
+def logi_cache_entry(cache, product_id, pairing):
+    """Return (key, entry) for PAIRING. Without a serial (its register read was lost) it
+    is the one cached entry with the same wpid, so the device keeps its reading."""
+    key = logi_cache_key(product_id, pairing)
+    entry = cache.get(key)
+    if isinstance(entry, dict) or pairing.get('serial'):
+        return key, entry if isinstance(entry, dict) else {}
+    prefix = f"{pairing['wpid']:04x}-"
+    matches = [k for k, v in cache.items() if k.startswith(prefix) and isinstance(v, dict)]
+    return (matches[0], cache[matches[0]]) if len(matches) == 1 else (key, {})
+
+
 def format_age(seconds):
     """Return a reading's age as `<1m', `12m', `3h' or `2d'."""
     minutes = int(max(0, seconds) // 60)
@@ -876,32 +923,145 @@ def save_logi_cache(cache, path=LOGI_CACHE):
         pass
 
 
+@contextlib.contextmanager
+def _logi_lock(cache_path, wait):
+    """Hold an exclusive lock beside the cache while talking to the receivers, so two of
+    our runs never take each other's answers. Yields False when another run still holds
+    it after WAIT seconds (and True when no lock file can be made: nothing to lock with)."""
+    path = Path(cache_path).with_name(f'.{Path(cache_path).name}.lock')
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle = open(path, 'a')
+    except OSError:
+        yield True
+        return
+    with handle:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        yield True
+
+
 # ---- Logitech receiver queries ----
 
 def _logi_call(hid, device):
     """Return call(dev, feat, func, params) -> answer, for HID++ 2.0 requests through DEVICE."""
     def call(dev, feat, func, params=b''):
-        return hidpp_request(hid, device, hidpp_short(dev, feat, func, HIDPP_SW_ID, params))
+        return hidpp_request(hid, device, hidpp_short(dev, feat, func, next_sw_id(), params))
     return call
 
 
 def _receiver_info_reader(hid, device):
-    """Return read_info(sub_register, param) for receiver_pairings(). It raises
-    TimeoutError when the receiver does not answer at all, so a wedged one is skipped."""
+    """Return read_info(sub_register, param) for receiver_pairings(): an answer's bytes, or
+    None for an error answer (an empty slot) or a lost one. It raises LogiReceiverError when
+    the receiver seems wedged -- no answer to its first read, or two misses in a row -- so
+    the caller falls back to cached readings instead of waiting out every read."""
+    state = {'answered': False, 'misses': 0}
+
     def read_info(sub_register, param=0):
-        request = hidpp10_register_read(REG_RECEIVER_INFO, [sub_register, param])
-        answer = hidpp_request(hid, device, request, timeout_ms=300)
+        answer = hidpp_request(hid, device, hidpp10_register_read(REG_RECEIVER_INFO, [sub_register, param]))
         if answer is None:
-            raise TimeoutError(f'receiver did not answer register 0xB5/0x{sub_register:02x}')
+            state['misses'] += 1
+            if not state['answered'] or state['misses'] >= 2:
+                rc = getattr(hid, 'last_write_rc', 0) or 0
+                raise LogiReceiverError(
+                    f'receiver did not answer register 0xB5/0x{sub_register:02x}'
+                    + (f' (write failed: IOReturn 0x{rc & 0xFFFFFFFF:08x})' if rc else ''))
+            return None
+        state['answered'], state['misses'] = True, 0
         return None if answer['error'] else answer['params']
     return read_info
 
 
-def query_logitech_hidpp_devices(backend=None, receivers=None, cache_path=LOGI_CACHE, now=None):
+def _logi_row(key, name, category, percent, charging, detail):
+    return {'name': name, 'address': f'logi-hidpp-{key}', 'category': category,
+            'percent': percent, 'charging': charging, 'detail': detail}
+
+
+def _cached_logi_row(key, entry, now, name=None, category=None):
+    """The last reading of a device that cannot be read now, with its age, or None. A device
+    last seen charging shows just the bolt, since its old level is out of date."""
+    at = entry.get('at')
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return None
+    name = name or entry.get('name') or 'Logitech device'
+    category = category or entry.get('category') or infer_category(name)
+    detail = f'{format_age(now - at)} ago'
+    if entry.get('charging'):
+        return _logi_row(key, name, category, None, True, detail)
+    percent = clamp_percent(entry.get('percent'))
+    return None if percent is None else _logi_row(key, name, category, percent, False, detail)
+
+
+def _cached_receiver_rows(cache, product_id, now):
+    """Cached readings of the devices last read through a receiver of PRODUCT_ID, for when
+    it cannot be read now."""
+    rows = []
+    for key, entry in cache.items():
+        if isinstance(entry, dict) and entry.get('receiver') == product_id:
+            row = _cached_logi_row(key, entry, now)
+            if row:
+                rows.append(row)
+    return rows
+
+
+def _query_receiver(backend, receiver, cache, now):
+    """Rows for the devices paired with RECEIVER, updating CACHE with what is read."""
+    device, product_id = receiver['device'], receiver['product_id']
+    try:
+        opened = backend.open(device) == 0
+    except Exception:
+        opened = False
+    if not opened:
+        return _cached_receiver_rows(cache, product_id, now)
+    try:
+        try:
+            pairings = receiver_pairings(_receiver_info_reader(backend, device), product_id)
+        except Exception:  # wedged or unplugged: show what was read before
+            return _cached_receiver_rows(cache, product_id, now)
+        call = _logi_call(backend, device)
+        rows = []
+        for pairing in pairings:
+            key, entry = logi_cache_entry(cache, product_id, pairing)
+            name = pairing['name'] or entry.get('name') or f"Logitech device {pairing['slot']}"
+            category = DEVICE_KIND_CATEGORY.get(pairing['kind']) or infer_category(name)
+            try:
+                reading = hidpp_battery(call, pairing['slot']) if hidpp_ping(call, pairing['slot']) else None
+            except Exception:
+                reading = None
+            if reading is None:
+                row = _cached_logi_row(key, entry, now, name, category)
+                if row:
+                    rows.append(row)
+                continue
+            percent, charging = reading
+            cache[key] = {'name': name, 'category': category, 'receiver': product_id, 'at': now,
+                          'charging': charging,
+                          'percent': entry.get('percent') if percent is None else percent}
+            rows.append(_logi_row(key, name, category, percent, charging, 'USB dongle'))
+        return rows
+    finally:
+        try:
+            backend.close(device)
+        except Exception:
+            pass
+
+
+def query_logitech_hidpp_devices(backend=None, receivers=None, cache_path=LOGI_CACHE, now=None,
+                                 wait=LOGI_LOCK_WAIT):
     """Battery of every device paired with a plugged-in Logitech Unifying/Bolt receiver.
-    A device that answers is read live and its reading cached; one that is asleep shows
-    its cached reading (detail `asleep · 3h ago'); one never read yet is left out. A
-    device charging without reporting its level comes back with percent None."""
+    A device that answers is read live and cached. One that is asleep, or behind a
+    receiver that cannot be read now, shows its cached reading with its age (detail
+    `3h ago'); one never read is left out. A device charging without reporting its level
+    comes back with percent None. With WAIT 0 (the routine refresh) nothing is done
+    while another run holds the receivers."""
     if backend is None:
         try:
             backend = _LogiIOKit()
@@ -914,69 +1074,30 @@ def query_logitech_hidpp_devices(backend=None, receivers=None, cache_path=LOGI_C
     if not receivers:
         return []
     now = time.time() if now is None else now
-    cache = load_logi_cache(cache_path)
-    found, changed = [], False
-    for receiver in receivers:
-        device, product_id = receiver['device'], receiver['product_id']
-        try:
-            if backend.open(device) != 0:
-                continue
-        except Exception:
-            continue
-        try:
-            call = _logi_call(backend, device)
-            try:
-                pairings = receiver_pairings(_receiver_info_reader(backend, device), product_id)
-            except Exception:
-                pairings = []
-            for pairing in pairings:
-                try:
-                    reading = hidpp_battery(call, pairing['slot']) if hidpp_ping(call, pairing['slot']) else None
-                except Exception:
-                    reading = None
-                key = logi_cache_key(product_id, pairing)
-                name = pairing['name'] or f"Logitech device {pairing['slot']}"
-                if reading:
-                    percent, charging = reading
-                    if percent is not None:  # keep the last known level while it charges
-                        cache[key] = {'name': name, 'percent': percent, 'charging': charging, 'at': now}
-                        changed = True
-                    detail = 'USB dongle'
-                else:
-                    entry = cache.get(key) if isinstance(cache.get(key), dict) else {}
-                    percent, at = clamp_percent(entry.get('percent')), entry.get('at')
-                    if percent is None or isinstance(at, bool) or not isinstance(at, (int, float)):
-                        continue
-                    charging, detail = False, f'asleep · {format_age(now - at)} ago'
-                found.append({
-                    'name': name,
-                    'address': f'logi-hidpp-{key}',
-                    'category': DEVICE_KIND_CATEGORY.get(pairing['kind']) or infer_category(name),
-                    'percent': percent,
-                    'charging': charging,
-                    'detail': detail,
-                })
-        finally:
-            try:
-                backend.close(device)
-            except Exception:
-                pass
-    if changed:
+    with _logi_lock(cache_path, wait) as locked:
+        cache = load_logi_cache(cache_path)
+        if not locked:
+            if not wait:
+                return []
+            return [row for receiver in receivers
+                    for row in _cached_receiver_rows(cache, receiver['product_id'], now)]
+        found = []
+        for receiver in receivers:
+            found.extend(_query_receiver(backend, receiver, cache, now))
+        cache['_checked_at'] = now
         save_logi_cache(cache, cache_path)
     return found
 
 
 def refresh_logitech_cache(cache_path=LOGI_CACHE, max_age=LOGI_REFRESH_SECONDS, now=None):
-    """Re-read the USB-receiver devices into the cache unless it is under MAX_AGE seconds
-    old. The bar's routine update calls this, so the popup has a recent reading even
-    when the device is asleep by the time it opens."""
+    """Re-read the USB-receiver devices into the cache, at most every MAX_AGE seconds and
+    never while another run is at it. The bar's routine update calls this, so the popup
+    has a recent reading even when the device is asleep by the time it opens."""
     now = time.time() if now is None else now
-    try:
-        if now - Path(cache_path).stat().st_mtime < max_age:
-            return
-    except OSError:
-        pass
-    query_logitech_hidpp_devices(cache_path=cache_path, now=now)
+    checked = load_logi_cache(cache_path).get('_checked_at')
+    if isinstance(checked, (int, float)) and not isinstance(checked, bool) and 0 <= now - checked < max_age:
+        return
+    query_logitech_hidpp_devices(cache_path=cache_path, now=now, wait=0)
 
 
 def logi_debug():
@@ -992,46 +1113,56 @@ def logi_debug():
         print('(is the receiver plugged in?)')
         return
     cache = load_logi_cache()
-    for number, receiver in enumerate(receivers, 1):
-        device, product_id = receiver['device'], receiver['product_id']
-        rc = backend.open(device)
-        print(f'receiver {number}: pid=0x{product_id:04x} open=0x{rc & 0xFFFFFFFF:08x}')
-        if rc != 0:
-            continue
-        try:
-            call = _logi_call(backend, device)
-            try:
-                pairings = receiver_pairings(_receiver_info_reader(backend, device), product_id)
-            except TimeoutError as error:
-                print(f'  {error}')
+    with _logi_lock(LOGI_CACHE, LOGI_LOCK_WAIT) as locked:
+        if not locked:
+            print('(another run is talking to the receiver; try again)')
+            return
+        for number, receiver in enumerate(receivers, 1):
+            device, product_id = receiver['device'], receiver['product_id']
+            rc = backend.open(device)
+            print(f'receiver {number}: pid=0x{product_id:04x} open=0x{rc & 0xFFFFFFFF:08x}')
+            if rc != 0:
                 continue
-            if not pairings:
-                print('  no paired devices')
-            for pairing in pairings:
-                slot = pairing['slot']
-                ping = call(slot, 0x00, 0x1, b'\x00\x00\x5a')
-                if ping is None:
-                    state = 'no answer'
-                elif ping['error']:
-                    state = f"unreachable, error 0x{ping['code']:02x}" + (
-                        ' (asleep or off: move it and retry)' if ping['code'] in (0x04, 0x09) else '')
-                else:
-                    state = f"awake, HID++ {ping['params'][0]}.{ping['params'][1]}"
-                print(f"  slot {slot}: {pairing['name'] or '?'} (wpid {pairing['wpid']:04x}, "
-                      f"kind {pairing['kind']}, serial {pairing['serial'] or '?'}): {state}")
-                if ping and not ping['error']:
-                    battery = hidpp_battery(call, slot)
-                    if battery is None:
-                        print('    battery: no level (no 0x1000/0x1004 feature, or no answer)')
-                    else:
-                        level = 'level unknown' if battery[0] is None else f'{battery[0]}%'
-                        print(f"    battery: {level}{', charging' if battery[1] else ''}")
-                entry = cache.get(logi_cache_key(product_id, pairing))
-                if isinstance(entry, dict) and isinstance(entry.get('at'), (int, float)):
-                    print(f"    cached: {entry.get('percent')}% from "
-                          f"{format_age(time.time() - entry['at'])} ago")
-        finally:
-            backend.close(device)
+            try:
+                _logi_debug_receiver(backend, device, product_id, cache)
+            finally:
+                backend.close(device)
+
+
+def _logi_debug_receiver(backend, device, product_id, cache):
+    call = _logi_call(backend, device)
+    try:
+        pairings = receiver_pairings(_receiver_info_reader(backend, device), product_id)
+    except LogiReceiverError as error:
+        print(f'  {error}')
+        return
+    if not pairings:
+        print('  no paired devices')
+    for pairing in pairings:
+        slot = pairing['slot']
+        ping = call(slot, 0x00, 0x1, b'\x00\x00\x5a')
+        if ping is None:
+            rc = backend.last_write_rc
+            state = f'write failed: IOReturn 0x{rc & 0xFFFFFFFF:08x}' if rc else 'no answer'
+        elif ping['error']:
+            state = f"unreachable, error 0x{ping['code']:02x}" + (
+                ' (asleep or off: move it and retry)' if ping['code'] in (0x04, 0x09) else '')
+        else:
+            state = f"awake, HID++ {ping['params'][0]}.{ping['params'][1]}"
+        print(f"  slot {slot}: {pairing['name'] or '?'} (wpid {pairing['wpid']:04x}, "
+              f"kind {pairing['kind']}, serial {pairing['serial'] or '?'}): {state}")
+        if ping and not ping['error']:
+            battery = hidpp_battery(call, slot)
+            if battery is None:
+                print('    battery: no level (no 0x1000/0x1004 feature, or no answer)')
+            else:
+                level = 'level unknown' if battery[0] is None else f'{battery[0]}%'
+                print(f"    battery: {level}{', charging' if battery[1] else ''}")
+        _, entry = logi_cache_entry(cache, product_id, pairing)
+        if isinstance(entry.get('at'), (int, float)):
+            level = 'level unknown' if entry.get('percent') is None else f"{entry.get('percent')}%"
+            print(f"    cached: {level}{', charging' if entry.get('charging') else ''}, "
+                  f"{format_age(time.time() - entry['at'])} ago")
 
 
 # ---- Live system runners ----

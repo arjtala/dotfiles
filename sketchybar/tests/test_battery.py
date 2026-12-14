@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -212,75 +214,189 @@ class PowerParseTests(unittest.TestCase):
             self.assertEqual(power.bar_summary(laptop_host), ('\uf242', '50% · 2h 00m', 'normal'))
 
 
+def long_answer(*data):
+    """A 20-byte HID++ long report (0x11) as hex: DATA, zero-padded."""
+    return bytes([0x11, *data]).ljust(20, b'\x00').hex()
+
+
+# Frames captured from a Unifying receiver (046d:c52b) with an MX Ergo (wpid 406f,
+# a trackball) paired in slot 1: requests (hex) -> the receiver's answers (hex).
+MX_ERGO_REGISTERS = {
+    '10ff83b5200000': ['11ff83b5200708406f0403080700000000000000'],  # pairing info
+    '10ff83b5300000': ['11ff83b5301a2b3c4d1e00000001000000000000'],  # extended: serial (anonymized) 1a2b3c4d
+    '10ff83b5400000': ['11ff83b540074d58204572676f00000000000000'],  # name 'MX Ergo'
+}
+MX_ERGO_AWAKE = {
+    '1001001a00005a': ['1101001a04055a00000000000000000000000000'],  # ping: HID++ 4.5
+    '1001000a100000': ['1101000a08000100000000000000000000000000'],  # GetFeature(0x1000): index 8
+    '1001080a000000': ['1101080a32140000000000000000000000000000'],  # 50 %, next 20 %, discharging
+}
+MX_ERGO_CHARGING = '1101080a00000100000000000000000000000000'      # level 0 (unknown), recharging
+ASLEEP_PING = '10018f001a0900'           # receiver: error 0x09, device unreachable
+EMPTY_SLOT = '10ff8f83b50300'            # receiver: error 0x03 for an empty slot's register
+CONNECT_NOTIFICATION = '10014104a86f40'  # receiver: slot 1 linked (sent as the device wakes)
+# Slot 2, synthetic: an MX Master 3 (wpid 4082, a mouse) with UnifiedBattery 0x1004 at index 6
+MX_MASTER_SLOT_2 = {
+    '10ff83b5210000': [long_answer(0xFF, 0x83, 0xB5, 0x21, 0x08, 0x08, 0x40, 0x82, 0x04, 0x02, 0x02)],
+    '10ff83b5310000': [long_answer(0xFF, 0x83, 0xB5, 0x31, 0x12, 0x34, 0x56, 0x78)],
+    '10ff83b5410000': [long_answer(0xFF, 0x83, 0xB5, 0x41, 11, *b'MX Master 3')],
+    '1002001a00005a': [long_answer(0x02, 0x00, 0x1A, 4, 5, 0x5A)],
+    '1002000a100000': [long_answer(0x02, 0x00, 0x0A, 0)],             # no 0x1000
+    '1002000a100400': [long_answer(0x02, 0x00, 0x0A, 6)],             # 0x1004 at index 6
+    '1002061a000000': [long_answer(0x02, 0x06, 0x1A, 64, 0x04, 1, 1)],  # 64 %, charging
+}
+
+
+def empty_slots(first):
+    """Answers for the Unifying pairing register of slots FIRST..6: all empty."""
+    return {f'10ff83b5{0x20 + slot - 1:02x}0000': [EMPTY_SLOT] for slot in range(first, 7)}
+
+
+class FakeReceiver:
+    """A scripted receiver: each request queues its answers as Input reports."""
+
+    def __init__(self, answers, product_id=0xC52B):
+        self.answers, self.product_id = answers, product_id
+        self.writes, self.queue, self.closed = [], [], False
+
+    def enumerate_receivers(self):
+        return [{'device': 'receiver', 'product_id': self.product_id}]
+
+    def open(self, device):
+        return 0
+
+    def write(self, device, frame):
+        self.writes.append(bytes(frame))
+        self.queue.extend(bytes.fromhex(answer) for answer in self.answers.get(bytes(frame).hex(), []))
+        return 0
+
+    def read(self, device, timeout_ms):
+        return self.queue.pop(0) if self.queue else b''
+
+    def close(self, device):
+        self.closed = True
+
+
 class LogitechHidppTests(unittest.TestCase):
-    """HID++ framing and the receiver/dongle battery query, with a scripted fake backend."""
+    """HID++ framing and the USB-receiver battery query, against frames from real hardware."""
 
-    def test_frame_roundtrip_and_error_parsing(self):
-        frame = power.hidpp_short(0x01, 0x05, 0x01, 0x0A, b'\x10\x00\x00')
-        self.assertEqual(frame, bytes([0x10, 0x01, 0x05, 0x1A, 0x10, 0x00, 0x00]))
-        ok = power.parse_hidpp_frame(frame)
-        self.assertEqual((ok['dev'], ok['feat'], ok['sub'], ok['seq'], ok['error']), (1, 5, 1, 0x0A, False))
-        err = power.parse_hidpp_frame(bytes([0x10, 0x01, 0x8F, 0x0A, 0x01, 0x00, 0x00]))
-        self.assertTrue(err['error'])
-        self.assertEqual((err['orig_feat'], err['code'], err['seq']), (0, 1, 0x0A))
+    def query(self, answers, cache, now=10_000.0):
+        return power.query_logitech_hidpp_devices(backend=FakeReceiver(answers), cache_path=cache, now=now)
+
+    def test_parses_answers_errors_and_skips_notifications(self):
+        ping = power.hidpp_short(0x01, 0x00, 0x1, 0x0A, b'\x00\x00\x5a')
+        self.assertEqual(ping, bytes.fromhex('1001001a00005a'))
+        ok = power.parse_hidpp_frame(bytes.fromhex(MX_ERGO_AWAKE['1001080a000000'][0]))
+        self.assertEqual((ok['dev'], ok['feat'], ok['func'], ok['swid'], ok['error']), (1, 8, 0, 0x0A, False))
+        self.assertEqual(ok['params'][:3], bytes([50, 20, 0]))
+        asleep = power.parse_hidpp_frame(bytes.fromhex(ASLEEP_PING))
+        self.assertEqual((asleep['error'], asleep['feat'], asleep['address'], asleep['code']), (True, 0x00, 0x1A, 0x09))
+        self.assertTrue(power.hidpp_answers(asleep, ping))
+        self.assertFalse(power.hidpp_answers(power.parse_hidpp_frame(bytes.fromhex(CONNECT_NOTIFICATION)), ping))
+        device_error = power.parse_hidpp_frame(bytes.fromhex(long_answer(0x01, 0xFF, 0x08, 0x0A, 0x05)))
+        self.assertEqual((device_error['error'], device_error['feat'], device_error['code']), (True, 0x08, 0x05))
+        empty = power.parse_hidpp_frame(bytes.fromhex(EMPTY_SLOT))
+        self.assertTrue(power.hidpp_answers(empty, power.hidpp10_register_read(0xB5, [0x21, 0])))
+        # a register answer for another sub-register (e.g. another process's read) is not ours
+        name = power.parse_hidpp_frame(bytes.fromhex(MX_ERGO_REGISTERS['10ff83b5400000'][0]))
+        self.assertFalse(power.hidpp_answers(name, power.hidpp10_register_read(0xB5, [0x20, 0])))
         self.assertIsNone(power.parse_hidpp_frame(b''))
-        self.assertIsNone(power.parse_hidpp_frame(bytes([0x99, 1, 2, 3, 4, 5, 6])))
+        self.assertIsNone(power.parse_hidpp_frame(bytes([0x20] * 15)))
 
-    def test_dongle_battery_query_with_fake_receiver(self):
-        """Script a fake receiver: slot 1 = MX Ergo (0x1000), slot 2 = MX Master (0x1004),
-        slots 3-6 empty. Verifies the whole ping -> feature-index -> battery -> name path."""
-        seq = power.HIDPP_SEQ
+    def test_battery_decoders(self):
+        self.assertEqual(power.battery_status_reading(bytes([50, 20, 0])), (50, False))
+        self.assertEqual(power.battery_status_reading(bytes([90, 50, 2])), (90, True))
+        self.assertEqual(power.battery_status_reading(bytes([0, 0, 1])), (None, True))
+        self.assertIsNone(power.battery_status_reading(bytes([0, 0, 0])))
+        self.assertEqual(power.unified_battery_reading(bytes([64, 4, 0, 0])), (64, False))
+        self.assertEqual(power.unified_battery_reading(bytes([0, 2, 1, 1])), (20, True))  # coarse level only
+        self.assertIsNone(power.unified_battery_reading(bytes([0, 0, 0, 0])))
 
-        def short(dev, feat, sub, params=b'\x00\x00\x00'):
-            return power.hidpp_short(dev, feat, sub, seq, params)
+    def test_reads_live_batteries_and_caches_them(self):
+        answers = {**MX_ERGO_REGISTERS, **MX_ERGO_AWAKE, **MX_MASTER_SLOT_2, **empty_slots(3)}
+        receiver = FakeReceiver(answers)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'sketchybar' / 'logitech-batteries.json'
+            devices = power.query_logitech_hidpp_devices(backend=receiver, cache_path=cache, now=1000.0)
+            saved = json.loads(cache.read_text())
+        self.assertEqual(
+            [(d['name'], d['category'], d['percent'], d['charging'], d['detail']) for d in devices],
+            [('MX Ergo', 'mouse', 50, False, 'USB dongle'), ('MX Master 3', 'mouse', 64, True, 'USB dongle')],
+        )
+        self.assertEqual(saved['406f-1a2b3c4d'], {'name': 'MX Ergo', 'percent': 50, 'charging': False, 'at': 1000.0})
+        self.assertIn('4082-12345678', saved)
+        # every request is a whole 7-byte report, report ID first: without it the receiver stalls
+        self.assertTrue(all(len(w) == 7 and w[0] == 0x10 for w in receiver.writes))
+        self.assertTrue(receiver.closed)
 
-        responses = {
-            # ping slot 1 and slot 2 (IRoot GetProtocolVersion: dev, feat 0x00, third byte 0x0A)
-            (1, 0x00, 0x0A, b'\x00\x00\x55'): short(1, 0, 0, b'\x00\x00\x55'),
-            (2, 0x00, 0x0A, b'\x00\x00\x55'): short(2, 0, 0, b'\x00\x00\x55'),
-            # slot 1: feature index for 0x1000 -> idx 5, battery 82% charging (status 1)
-            (1, 0x00, 0x1A, b'\x10\x00\x00'): short(1, 0, 1, b'\x05\x00\x00'),
-            (1, 0x05, 0x1A, b'\x00\x00\x00'): short(1, 5, 1, bytes([82, 0, 1])),
-            # slot 2: no 0x1000 (error), 0x1004 -> idx 3, battery 64% discharging (status 0)
-            (2, 0x00, 0x1A, b'\x10\x00\x00'): power.hidpp_short(2, 0x8F, 0x0, seq, b'\x01\x00\x00'),
-            (2, 0x00, 0x1A, b'\x10\x04\x00'): short(2, 0, 1, b'\x03\x00\x00'),
-            (2, 0x03, 0x1A, b'\x00\x00\x00'): short(2, 3, 1, bytes([64, 0, 0])),
-            # names: slot 1 long response 'MX Ergo', slot 2 long response 'MX Master 3'
-            (0xFF, 0x83, 0xB5, b'\x40\x00\x00'): bytes([0x11, 0xFF, 0x83, 0xB5, 7]) + b'MX Ergo' + b'\x00' * 8,
-            (0xFF, 0x83, 0xB5, b'\x41\x00\x00'): bytes([0x11, 0xFF, 0x83, 0xB5, 11]) + b'MX Master 3' + b'\x00' * 4,
+    def test_asleep_device_shows_its_cached_reading(self):
+        answers = {**MX_ERGO_REGISTERS, **empty_slots(2),
+                   '1001001a00005a': [CONNECT_NOTIFICATION, ASLEEP_PING]}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'logitech-batteries.json'
+            self.assertEqual(self.query(answers, cache), [])  # never read: nothing to show
+            cache.write_text(json.dumps({'406f-1a2b3c4d': {
+                'name': 'MX Ergo', 'percent': 50, 'charging': True, 'at': 10_000.0 - 2 * 3600}}))
+            devices = self.query(answers, cache)
+        self.assertEqual([(d['name'], d['percent'], d['charging'], d['detail']) for d in devices],
+                         [('MX Ergo', 50, False, 'asleep · 2h ago')])
+
+    def test_charging_device_without_level_keeps_cached_level(self):
+        answers = {**MX_ERGO_REGISTERS, **MX_ERGO_AWAKE, **empty_slots(2),
+                   '1001080a000000': [MX_ERGO_CHARGING]}
+        answers['1001000a100400'] = [long_answer(0x01, 0x00, 0x0A, 0)]  # no 0x1004 either
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'logitech-batteries.json'
+            entry = {'name': 'MX Ergo', 'percent': 50, 'charging': False, 'at': 1.0}
+            cache.write_text(json.dumps({'406f-1a2b3c4d': entry}))
+            devices = self.query(answers, cache)
+            self.assertEqual(json.loads(cache.read_text()), {'406f-1a2b3c4d': entry})
+        self.assertEqual([(d['name'], d['percent'], d['charging']) for d in devices], [('MX Ergo', None, True)])
+        merged = power.merge_devices(devices)
+        self.assertEqual([(d['name'], d['percent'], d['charging']) for d in merged], [('MX Ergo', None, True)])
+        self.assertEqual(battery.device_row_text(merged[0]).rstrip()[-1], power.BOLT_ICON)
+
+    def test_bolt_pairing_registers(self):
+        registers = {
+            (0x51, 0): bytes([0x51, 0x02, 0x82, 0x40, 0x12, 0x34, 0x56, 0x78]),
+            (0x61, 1): bytes([0x61, 0x01, 11]) + b'MX Master 3',
         }
+        self.assertEqual(power.receiver_pairings(lambda sub, param: registers.get((sub, param)), 0xC548),
+                         [{'slot': 1, 'wpid': 0x4082, 'kind': 2, 'serial': '12345678', 'name': 'MX Master 3'}])
 
-        class FakeHid:
+    def test_silent_receiver_is_skipped(self):
+        receiver = FakeReceiver({})
+        with tempfile.TemporaryDirectory() as tmp:
+            devices = power.query_logitech_hidpp_devices(backend=receiver, cache_path=Path(tmp) / 'c.json')
+        self.assertEqual(devices, [])
+        self.assertEqual(len(receiver.writes), 1)  # gave up after the first unanswered register read
+        self.assertTrue(receiver.closed)
+
+    def test_iokit_write_sends_the_report_id_byte(self):
+        class FakeIOKit:
             def __init__(self):
-                self.writes = []
-                self.pending = b''
+                self.calls = []
 
-            def open(self, device):
-                return True
-
-            def write(self, device, report_id, frame):
-                self.writes.append((report_id, frame))
-                # key on raw third byte (register reads don't use the seq nibble); frame[0] is 0x10
-                self.pending = responses.get((frame[1], frame[2], frame[3], bytes(frame[4:7])),
-                                             responses.get((frame[1], frame[2], frame[3]), b''))
+            def IOHIDDeviceSetReport(self, *args):
+                self.calls.append(args)
                 return 0
 
-            def read(self, device, report_id, timeout_ms=250):
-                pending, self.pending = self.pending, b''
-                return pending
+        hid = object.__new__(power._LogiIOKit)
+        hid.iokit = FakeIOKit()
+        request = power.hidpp_short(1, 0x00, 0x1, 0x0A, b'\x00\x00\x5a')
+        self.assertEqual(hid.write('device', request), 0)
+        self.assertEqual(hid.iokit.calls, [('device', 1, 0x10, request, 7)])
 
-            def close(self, device):
-                pass
-
-            def enumerate_receivers(self):
-                return [{'device': object(), 'product_id': 0xC52B}]
-
-        devices = power.query_logitech_hidpp_devices(backend=FakeHid())
-        self.assertEqual(
-            [(d['name'], d['category'], d['percent'], d['charging']) for d in devices],
-            [('MX Ergo', 'mouse', 82, True), ('MX Master 3', 'mouse', 64, False)],
-        )
-        self.assertTrue(all(d['address'].startswith('logi-hidpp-c52b-') for d in devices))
+    def test_refresh_skips_a_fresh_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'logitech-batteries.json'
+            cache.write_text('{}')
+            written = cache.stat().st_mtime
+            with mock.patch.object(power, 'query_logitech_hidpp_devices') as query:
+                power.refresh_logitech_cache(cache_path=cache, now=written + 10)
+                query.assert_not_called()
+                power.refresh_logitech_cache(cache_path=cache, now=written + power.LOGI_REFRESH_SECONDS + 1)
+                query.assert_called_once()
 
     def test_no_backend_or_no_receivers_returns_empty(self):
         self.assertEqual(power.query_logitech_hidpp_devices(backend=object(), receivers=[]), [])
@@ -288,7 +404,7 @@ class LogitechHidppTests(unittest.TestCase):
     def test_dongle_devices_merge_with_bluetooth_devices(self):
         merged = power.merge_devices(
             [{'name': 'ArjPad', 'address': '1C:36:BB:07:A1:79', 'category': 'trackpad', 'percent': 96, 'charging': False}],
-            [{'name': 'MX Ergo', 'address': 'logi-hidpp-c52b-0001-1', 'category': 'mouse', 'percent': 82,
+            [{'name': 'MX Ergo', 'address': 'logi-hidpp-406f-1a2b3c4d', 'category': 'mouse', 'percent': 82,
               'charging': True, 'detail': 'USB dongle'}],
         )
         self.assertEqual([(d['name'], d['percent']) for d in merged], [('ArjPad', 96), ('MX Ergo', 82)])
@@ -320,6 +436,18 @@ class SketchyBarPopupTests(unittest.TestCase):
         for _, (txt, _) in rows.items():
             if txt is not None:
                 self.assertLessEqual(len(txt), battery.WIDTH)
+
+
+    def test_update_refreshes_the_dongle_cache_only_while_the_popup_is_closed(self):
+        snap = {'host': {'kind': 'ac', 'percent': None, 'minutes': None}, 'devices': []}
+        for popup_open, refreshes in ((False, 1), (True, 0)):
+            with mock.patch.dict(os.environ, {'SENDER': 'routine'}), \
+                 mock.patch.object(battery.p, 'is_open', return_value=popup_open), \
+                 mock.patch.object(battery.power, 'collect', return_value=snap), \
+                 mock.patch.object(battery, 'render'), \
+                 mock.patch.object(battery.power, 'refresh_logitech_cache') as refresh:
+                battery.update()
+            self.assertEqual(refresh.call_count, refreshes)
 
 
 if __name__ == '__main__':

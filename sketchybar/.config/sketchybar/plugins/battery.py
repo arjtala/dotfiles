@@ -54,7 +54,8 @@ def clip(text, length):
 def device_row_text(device):
     """Format one peripheral as fixed-width `icon  name ... [bolt]NN%'."""
     glyph = power.device_icon(device.get('category'))
-    pct_str = f"{power.BOLT_ICON} {device['percent']}%" if device.get('charging') else f"{device['percent']}%"
+    pct = '' if device['percent'] is None else f"{device['percent']}%"  # None: charging, level unknown
+    pct_str = f"{power.BOLT_ICON} {pct}".rstrip() if device.get('charging') else pct
     detail = device.get('detail') or ''
     raw_name = f"{device['name']} ({detail})" if detail else device['name']
     # Reserve space for `G  ` (3 cols) + at least 2 spaces + pct_str
@@ -122,6 +123,10 @@ def update():
         return
     open_now = p.is_open(ITEM)
     render(power.collect(include_peripherals=open_now), open_now)
+    if not open_now:
+        # Catch a USB-receiver mouse while it is in use, so the popup has a recent
+        # reading even when the mouse is asleep by the time the popup opens
+        power.refresh_logitech_cache()
 
 
 def toggle():
@@ -137,9 +142,6 @@ def status():
         print(f'  {device_row_text(dev)}')
     if not snap['devices']:
         print('  (no connected peripheral batteries)')
-    hint = power.logitech_hidpp_hint()
-    if hint:
-        print(f'hint:  {hint}')
 
 
 def main():

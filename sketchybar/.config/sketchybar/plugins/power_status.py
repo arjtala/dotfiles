@@ -10,12 +10,14 @@ Discovers:
   - Connected peripherals (`devices`):
       * macOS: `ioreg -r -k BatteryPercent -d 1' (Magic Trackpad, BLE mice/keyboards)
                plus `system_profiler SPBluetoothDataType -json' (AirPods, headsets, etc.)
-               plus HID++ 2.0 battery queries to Logitech Unifying/Bolt USB dongles via libhidapi
+               plus HID++ battery queries to Logitech Unifying/Bolt USB receivers over IOKit
+               (the last reading is cached and shown while the device sleeps)
       * Linux: `/sys/class/power_supply/*' (`scope == Device' / `hid-*', covering both
                Bluetooth and Logitech HID++ Unifying/Bolt devices) plus `upower -d'
 
 Compatible with Python 3.9+ (macOS system python3) with no third-party dependencies.
 """
+import collections
 import ctypes
 import ctypes.util
 import json
@@ -158,8 +160,8 @@ def merge_devices(*device_lists):
         for dev in devices:
             pct = clamp_percent(dev.get('percent'))
             name = (dev.get('name') or '').strip()
-            if pct is None or not name:
-                continue
+            if not name or (pct is None and not dev.get('charging')):
+                continue  # a charging device may not know its level
             addr_key = normalize_key(dev.get('address'))
             name_key = normalize_key(name)
             if (addr_key and addr_key in seen_keys) or name_key in seen_names:
@@ -530,105 +532,130 @@ def parse_linux_upower(text):
     return peripherals
 
 
-# ---- Logitech Unifying / Bolt USB receivers (HID++ 2.0 battery queries) ----
+# ---- Logitech Unifying / Bolt USB receivers (HID++ battery queries) ----
 #
 # macOS exposes BatteryPercent only for Bluetooth HID devices. Logitech mice and
-# trackballs on the little Unifying (046d:c52b) or Bolt (046d:c548) USB dongles
+# trackballs on the little Unifying (046d:c52b) or Bolt (046d:c548) USB receivers
 # look like plain wired USB mice to the OS, so the battery has to be asked over
-# HID++ directly, the same way Solaar does on Linux. The receiver's vendor
-# interface (usage page 0xFF00) is reached with IOHIDManager's SetReport/GetReport
-# (report IDs 0x10 short / 0x11 long) using only stdlib ctypes -- no libhidapi
-# dependency. On some setups macOS asks for Input Monitoring permission for the
-# process that runs the query (SketchyBar).
+# HID++, the way Solaar does on Linux, through the receiver's vendor interface
+# (usage page 0xFF00, which needs no Input Monitoring permission):
+#
+#   - Requests are 7-byte Output reports 0x10 whose buffer starts with the
+#     report-ID byte: IOHIDDeviceSetReport sends it as-is, and without that byte
+#     the receiver stalls the SET_REPORT (0xe0005000, kUSBHostReturnPipeStalled).
+#   - Answers arrive on their own as Input reports 0x10/0x11 (devices answer short
+#     requests with long reports), so an input-report callback collects them while
+#     the run loop is pumped; GetReport cannot read them.
+#   - The receiver answers its 0xB5 registers (paired devices, their names) itself.
+#   - An idle device drops its radio link, and the receiver then answers every
+#     request for it with error 0x09. Its last reading is kept in LOGI_CACHE and
+#     shown, marked asleep, until it can be read again.
 
 LOGITECH_VENDOR_ID = 0x046D
-LOGI_RECEIVER_PIDS = (0xC52B, 0xC548)  # Unifying, Bolt
+LOGI_UNIFYING_PIDS = (0xC52B, 0xC532)
+LOGI_BOLT_PIDS = (0xC548,)
+LOGI_RECEIVER_PIDS = LOGI_UNIFYING_PIDS + LOGI_BOLT_PIDS
+LOGI_SLOTS = range(1, 7)
+LOGI_CACHE = Path.home() / '.cache' / 'sketchybar' / 'logitech-batteries.json'
+LOGI_REFRESH_SECONDS = 300
 HIDPP_USAGE_PAGE = 0xFF00
-HIDPP_REPORT_SHORT = 0x10
-HIDPP_REPORT_LONG = 0x11
-HIDPP_REPORT_TYPE_INPUT = 0
-HIDPP_REPORT_TYPE_OUTPUT = 1
-HIDPP_REPORT_TYPE_FEATURE = 2
-HIDPP_SEQ = 0x0A  # our marker nibble; responses echo it back
-FEAT_BATTERY_LEVEL_1000 = 0x1000  # BatteryUnifiedLevelStatus (MX Ergo and most 2.0 devices)
-FEAT_BATTERY_UNIFIED_1004 = 0x1004  # UnifiedBattery (newer Bolt devices)
-_KCFNUMBER_INT = 9  # kCFNumberIntType
+HIDPP_SHORT = 0x10               # report ID of 7-byte messages
+HIDPP_LONG = 0x11                # report ID of 20-byte messages
+HIDPP_RECEIVER = 0xFF            # device index of the receiver itself
+HIDPP_SW_ID = 0x0A               # our software-ID nibble; answers echo it
+HIDPP10_ERROR = 0x8F             # error answer from the receiver (HID++ 1.0)
+HIDPP20_ERROR = 0xFF             # error answer from a device (HID++ 2.0)
+HIDPP10_GET_LONG_REGISTER = 0x83
+REG_RECEIVER_INFO = 0xB5
+FEAT_BATTERY_STATUS = 0x1000     # MX Ergo, MX Master 2S and most HID++ 2.0 mice
+FEAT_UNIFIED_BATTERY = 0x1004    # MX Master 3, MX Anywhere 3 and newer Bolt devices
+BATTERY_ON_POWER = (1, 2, 3, 4)  # recharging, almost full, full, slow recharge
+UNIFIED_APPROX_PERCENT = ((8, 90), (4, 50), (2, 20), (1, 5))  # coarse level flag -> percent
+DEVICE_KIND_CATEGORY = {0x01: 'keyboard', 0x02: 'mouse', 0x03: 'keyboard', 0x08: 'mouse',
+                        0x09: 'trackpad', 0x0B: 'gamepad', 0x0D: 'headphones'}
+_IOHID_REPORT_TYPE_OUTPUT = 1
+_KCFNUMBER_INT = 9               # kCFNumberIntType
+_KCFRUNLOOP_RUN_FINISHED = 1     # the run loop had nothing to wait on
+_REPORT_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                    ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_long)
 
 
 class _LogiIOKit:
-    """HID++ transport over IOHIDManager/IOHIDDevice, via stdlib ctypes only."""
+    """HID++ transport over IOHIDManager/IOHIDDevice, via stdlib ctypes only.
+    One receiver is open at a time: its Input reports queue up for read()."""
+
+    BUFFER_SIZE = 64  # above the receiver's MaxInputReportSize (32)
 
     def __init__(self):
         self.iokit = ctypes.CDLL(ctypes.util.find_library('IOKit'))
         self.cf = ctypes.CDLL(ctypes.util.find_library('CoreFoundation'))
-        # 64-bit framework pointers: ctypes defaults every return to a 32-bit int, which truncates them
-        for lib, name, restype in (
-            (self.iokit, 'IOHIDManagerCreate', ctypes.c_void_p),
-            (self.iokit, 'IOHIDManagerCopyDevices', ctypes.c_void_p),
-            (self.iokit, 'IOHIDDeviceGetProperty', ctypes.c_void_p),
-            (self.iokit, 'IOHIDDeviceOpen', ctypes.c_int),
-            (self.iokit, 'IOHIDDeviceSetReport', ctypes.c_int),
-            (self.iokit, 'IOHIDDeviceGetReport', ctypes.c_int),
-            (self.cf, 'CFStringCreateWithCString', ctypes.c_void_p),
-            (self.cf, 'CFNumberCreate', ctypes.c_void_p),
-            (self.cf, 'CFDictionaryCreateMutable', ctypes.c_void_p),
-            (self.cf, 'CFSetGetCount', ctypes.c_long),
-            (self.cf, 'CFNumberGetValue', ctypes.c_int),
+        vp, i32, u32, clong = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_long
+        # Declare every signature: ctypes defaults returns to a 32-bit int, which truncates pointers
+        for lib, name, restype, argtypes in (
+            (self.iokit, 'IOHIDManagerCreate', vp, [vp, u32]),
+            (self.iokit, 'IOHIDManagerSetDeviceMatching', None, [vp, vp]),
+            (self.iokit, 'IOHIDManagerCopyDevices', vp, [vp]),
+            (self.iokit, 'IOHIDDeviceGetProperty', vp, [vp, vp]),
+            (self.iokit, 'IOHIDDeviceOpen', i32, [vp, u32]),
+            (self.iokit, 'IOHIDDeviceClose', i32, [vp, u32]),
+            (self.iokit, 'IOHIDDeviceSetReport', i32, [vp, i32, clong, ctypes.c_char_p, clong]),
+            (self.iokit, 'IOHIDDeviceRegisterInputReportCallback', None, [vp, vp, clong, vp, vp]),
+            (self.iokit, 'IOHIDDeviceScheduleWithRunLoop', None, [vp, vp, vp]),
+            (self.iokit, 'IOHIDDeviceUnscheduleFromRunLoop', None, [vp, vp, vp]),
+            (self.cf, 'CFStringCreateWithCString', vp, [vp, ctypes.c_char_p, u32]),
+            (self.cf, 'CFNumberCreate', vp, [vp, i32, vp]),
+            (self.cf, 'CFNumberGetValue', ctypes.c_bool, [vp, i32, vp]),
+            (self.cf, 'CFDictionaryCreateMutable', vp, [vp, clong, vp, vp]),
+            (self.cf, 'CFDictionarySetValue', None, [vp, vp, vp]),
+            (self.cf, 'CFSetGetCount', clong, [vp]),
+            (self.cf, 'CFSetGetValues', None, [vp, ctypes.POINTER(vp)]),
+            (self.cf, 'CFRunLoopGetCurrent', vp, []),
+            (self.cf, 'CFRunLoopRunInMode', i32, [vp, ctypes.c_double, ctypes.c_bool]),
         ):
-            getattr(lib, name).restype = restype
-        self.iokit.IOHIDManagerCreate.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        self.iokit.IOHIDManagerSetDeviceMatching.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        self.iokit.IOHIDManagerCopyDevices.argtypes = [ctypes.c_void_p]
-        self.iokit.IOHIDDeviceGetProperty.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        self.iokit.IOHIDDeviceOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        self.iokit.IOHIDDeviceClose.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        self.iokit.IOHIDDeviceSetReport.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_char_p, ctypes.c_long]
-        self.iokit.IOHIDDeviceGetReport.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_char_p,
-            ctypes.POINTER(ctypes.c_long), ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_void_p, ctypes.c_void_p]
-        self.cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
-        self.cf.CFNumberCreate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        self.cf.CFDictionaryCreateMutable.argtypes = [ctypes.c_void_p, ctypes.c_long,
-                                                      ctypes.c_void_p, ctypes.c_void_p]
-        self.cf.CFDictionarySetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        self.cf.CFSetGetCount.argtypes = [ctypes.c_void_p]
-        self.cf.CFSetGetValues.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-        self.cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            function = getattr(lib, name)
+            function.restype, function.argtypes = restype, argtypes
+        self.mode = vp.in_dll(self.cf, 'kCFRunLoopDefaultMode').value
+        self.loop = self.cf.CFRunLoopGetCurrent()
         self.mgr = self.iokit.IOHIDManagerCreate(None, 0)
+        self._device_set = None                             # keeps the enumerated devices alive
+        self._callback = _REPORT_CALLBACK(self._on_report)  # must outlive its registration
+        self._buffers = {}
+        self._reports = collections.deque()
+
+    def _on_report(self, context, result, sender, report_type, report_id, report, length):
+        if result == 0 and report and length > 0:
+            self._reports.append(ctypes.string_at(report, length))
 
     def _cf_string(self, text):
-        return self.cf.CFStringCreateWithCString(None, text.encode(), 0x08000100)
+        return self.cf.CFStringCreateWithCString(None, text.encode(), 0x08000100)  # UTF-8
 
     def _cf_number(self, value):
         number = ctypes.c_int(value)
         return self.cf.CFNumberCreate(None, _KCFNUMBER_INT, ctypes.byref(number))
 
     def _int_property(self, device, name):
-        key = self._cf_string(name)
-        prop = self.iokit.IOHIDDeviceGetProperty(device, key)
+        prop = self.iokit.IOHIDDeviceGetProperty(device, self._cf_string(name))
         if not prop:
             return None
         value = ctypes.c_int()
         self.cf.CFNumberGetValue(prop, _KCFNUMBER_INT, ctypes.byref(value))
         return value.value
 
-    def _matching_dict(self):
-        matching = self.cf.CFDictionaryCreateMutable(None, 0, None, None)
+    def enumerate_receivers(self):
+        """Return [{'device', 'product_id'}] for the HID++ interface of every Unifying/Bolt receiver."""
+        matching = self.cf.CFDictionaryCreateMutable(
+            None, 0,
+            ctypes.addressof(ctypes.c_char.in_dll(self.cf, 'kCFTypeDictionaryKeyCallBacks')),
+            ctypes.addressof(ctypes.c_char.in_dll(self.cf, 'kCFTypeDictionaryValueCallBacks')))
         for name, value in (('VendorID', LOGITECH_VENDOR_ID), ('PrimaryUsagePage', HIDPP_USAGE_PAGE)):
             self.cf.CFDictionarySetValue(matching, self._cf_string(name), self._cf_number(value))
-        return matching
-
-    def enumerate_receivers(self):
-        """Return [{'device', 'product_id'}] for every Unifying/Bolt vendor interface."""
-        self.iokit.IOHIDManagerSetDeviceMatching(self.mgr, self._matching_dict())
-        device_set = self.iokit.IOHIDManagerCopyDevices(self.mgr)
-        if not device_set:
+        self.iokit.IOHIDManagerSetDeviceMatching(self.mgr, matching)
+        self._device_set = self.iokit.IOHIDManagerCopyDevices(self.mgr)
+        if not self._device_set:
             return []
-        count = self.cf.CFSetGetCount(device_set)
+        count = self.cf.CFSetGetCount(self._device_set)
         devices = (ctypes.c_void_p * count)()
-        self.cf.CFSetGetValues(device_set, devices)
+        self.cf.CFSetGetValues(self._device_set, devices)
         receivers = []
         for device in devices:
             product_id = self._int_property(device, 'ProductID')
@@ -637,271 +664,374 @@ class _LogiIOKit:
         return receivers
 
     def open(self, device):
-        """Return True when the vendor interface opened (0 == kIOReturnSuccess)."""
-        return self.iokit.IOHIDDeviceOpen(device, 0) == 0
-
-    def open_rc(self, device):
-        """Return the raw IOReturn from IOHIDDeviceOpen, for diagnostics."""
-        return int(self.iokit.IOHIDDeviceOpen(device, 0))
-
-    def write(self, device, report_id, frame):
-        """Write an HID++ short/long frame, trying Output then Feature reports.
-        IOHIDDeviceSetReport takes the payload without the report-ID byte. Logitech's
-        vendor interface declares the HID++ channel as feature reports on some
-        receivers, and SetReport with the wrong direction fails with
-        kIOHIDErrorGeneral (0xe0005000)."""
-        payload = self._payload(report_id, frame)
-        rc = int(self.iokit.IOHIDDeviceSetReport(
-            device, HIDPP_REPORT_TYPE_OUTPUT, report_id, payload, len(payload)))
-        if rc != 0:
-            payload = self._payload(report_id, frame)
-            rc = int(self.iokit.IOHIDDeviceSetReport(
-                device, HIDPP_REPORT_TYPE_FEATURE, report_id, payload, len(payload)))
+        """Open DEVICE and start queueing its Input reports; return the IOReturn (0 = success)."""
+        rc = int(self.iokit.IOHIDDeviceOpen(device, 0))
+        if rc == 0:
+            buffer = self._buffers[device] = (ctypes.c_uint8 * self.BUFFER_SIZE)()
+            self._reports.clear()
+            self.iokit.IOHIDDeviceRegisterInputReportCallback(
+                device, ctypes.addressof(buffer), self.BUFFER_SIZE,
+                ctypes.cast(self._callback, ctypes.c_void_p), None)
+            self.iokit.IOHIDDeviceScheduleWithRunLoop(device, self.loop, self.mode)
         return rc
 
-    @staticmethod
-    def _payload(report_id, frame):
-        return bytes(frame[1:] if frame and frame[0] == report_id else frame)
-
-    def write_feature(self, device, report_id, frame):
-        """Explicit Feature-report write, for debug output."""
-        payload = self._payload(report_id, frame)
+    def write(self, device, frame):
+        """Send FRAME, report-ID byte first, as an Output report; return the IOReturn (0 = success)."""
+        frame = bytes(frame)
         return int(self.iokit.IOHIDDeviceSetReport(
-            device, HIDPP_REPORT_TYPE_FEATURE, report_id, payload, len(payload)))
+            device, _IOHID_REPORT_TYPE_OUTPUT, frame[0], frame, len(frame)))
 
-    def read(self, device, report_id, timeout_ms=300):
-        buf = (ctypes.c_uint8 * 32)()
-        length = ctypes.c_long(32)
-        rc = int(self.iokit.IOHIDDeviceGetReport(
-            device, HIDPP_REPORT_TYPE_INPUT, report_id, buf, ctypes.byref(length),
-            0, int(timeout_ms), None, None))
-        if rc != 0 or length.value <= 0:
-            return b''
-        # IOHIDDeviceGetReport drops the report-ID byte; put it back for the frame parser
-        return bytes([report_id]) + bytes(buf[:length.value])
+    def read(self, device, timeout_ms):
+        """Return the open receiver's next Input report (report-ID byte first), or b'' after TIMEOUT_MS."""
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while not self._reports:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self.cf.CFRunLoopRunInMode(
+                    self.mode, remaining, True) == _KCFRUNLOOP_RUN_FINISHED:
+                return b''
+        return self._reports.popleft()
 
     def close(self, device):
+        buffer = self._buffers.pop(device, None)
+        if buffer is not None:
+            self.iokit.IOHIDDeviceRegisterInputReportCallback(
+                device, ctypes.addressof(buffer), self.BUFFER_SIZE, None, None)
+            self.iokit.IOHIDDeviceUnscheduleFromRunLoop(device, self.loop, self.mode)
         self.iokit.IOHIDDeviceClose(device, 0)
 
 
-# ---- HID++ framing (pure, unit-tested) ----
+# ---- HID++ messages and battery decoding (pure, unit-tested) ----
 
-def hidpp_short(dev, feat, sub, seq, params=b'\x00\x00\x00'):
-    """Build a 7-byte HID++ 2.0 short message."""
+def hidpp_short(dev, feat, func, swid=HIDPP_SW_ID, params=b'\x00\x00\x00'):
+    """Build a 7-byte HID++ 2.0 request: report 0x10, device index, feature index,
+    function << 4 | software ID, then three parameter bytes."""
     params = (bytes(params) + b'\x00\x00\x00')[:3]
-    return bytes([0x10, dev & 0xFF, feat & 0xFF, ((sub & 0x0F) << 4) | (seq & 0x0F)]) + params
+    return bytes([HIDPP_SHORT, dev & 0xFF, feat & 0xFF, ((func & 0x0F) << 4) | (swid & 0x0F)]) + params
+
+
+def hidpp10_register_read(register, params=b''):
+    """Build the receiver's HID++ 1.0 long-register read (sub-ID 0x83) of REGISTER."""
+    params = (bytes(params) + b'\x00\x00\x00')[:3]
+    return bytes([HIDPP_SHORT, HIDPP_RECEIVER, HIDPP10_GET_LONG_REGISTER, register & 0xFF]) + params
 
 
 def parse_hidpp_frame(data):
-    """Parse one HID++ frame into {dev, feat, sub, seq, params, error, orig_feat, code, raw} or None.
-    Error frames (feature 0x8F) carry the original feature in the high nibble of byte 3
-    and the error code in byte 4."""
-    if not data or len(data) < 7 or data[0] not in (0x10, 0x11):
+    """Parse one HID++ report into a dict, or None when DATA is not HID++.
+    `feat' is the feature index (HID++ 2.0) or sub-ID (HID++ 1.0) and `address' the
+    byte after it (function << 4 | software ID, or a register). Error answers (0x8F
+    from the receiver, 0xFF from a HID++ 2.0 device) carry the request's feat and
+    address, so they come back with those, `error' set, and the error `code'."""
+    if not data or len(data) < 7 or data[0] not in (HIDPP_SHORT, HIDPP_LONG):
         return None
-    feat = data[2]
-    if feat == 0x8F:
-        return {'dev': data[1], 'feat': feat, 'sub': data[3] >> 4, 'seq': data[3] & 0x0F,
-                'params': bytes(data[4:]), 'error': True, 'orig_feat': data[3] >> 4,
-                'code': data[4], 'raw': bytes(data)}
-    return {'dev': data[1], 'feat': feat, 'sub': data[3] >> 4, 'seq': data[3] & 0x0F,
-            'params': bytes(data[4:]), 'error': False, 'orig_feat': None, 'code': 0, 'raw': bytes(data)}
+    data = bytes(data)
+    error = data[2] in (HIDPP10_ERROR, HIDPP20_ERROR)
+    feat, address, params = (data[3], data[4], data[5:]) if error else (data[2], data[3], data[4:])
+    return {'dev': data[1], 'feat': feat, 'address': address, 'func': address >> 4,
+            'swid': address & 0x0F, 'params': params, 'error': error,
+            'code': data[5] if error else 0, 'raw': data}
 
 
-def _hidpp_exchange(hid, handle, dev, feat, sub, seq, params, timeout_ms=250, deadline_ms=800):
-    """Write one short request (report 0x10) and return the matching response dict, or None."""
-    if hid.write(handle, HIDPP_REPORT_SHORT, hidpp_short(dev, feat, sub, seq, params)) < 0:
+def hidpp_answers(frame, request):
+    """True when parsed FRAME is the answer, or the error answer, to REQUEST."""
+    if not frame or (frame['dev'], frame['feat'], frame['address']) != (request[1], request[2], request[3]):
+        return False
+    # 0xB5 answers also echo the sub-register, which keeps concurrent register reads apart
+    return frame['error'] or request[2] != HIDPP10_GET_LONG_REGISTER or frame['params'][:1] == request[4:5]
+
+
+def hidpp_request(hid, device, request, timeout_ms=500):
+    """Write REQUEST and return the parsed answer (possibly an error answer), or None
+    when the write fails or nothing answers within TIMEOUT_MS. Other traffic, such as
+    connection notifications, is skipped."""
+    if hid.write(device, request) != 0:
         return None
-    deadline = time.monotonic() + deadline_ms / 1000.0
-    while time.monotonic() < deadline:
-        frame = parse_hidpp_frame(hid.read(handle, HIDPP_REPORT_SHORT, timeout_ms))
-        if not frame or frame['dev'] != dev:
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return None
+        frame = parse_hidpp_frame(hid.read(device, remaining_ms))
+        if hidpp_answers(frame, request):
+            return frame
+
+
+def battery_status_reading(params):
+    """Decode feature 0x1000 GetBatteryLevelStatus: [level %, next level %, status].
+    Returns (percent, charging); percent is None while charging, when devices such as
+    the MX Ergo report level 0 (unknown)."""
+    if len(params) < 3:
+        return None
+    charging = params[2] in BATTERY_ON_POWER
+    if not params[0]:
+        return (None, True) if charging else None
+    return clamp_percent(params[0]), charging
+
+
+def unified_battery_reading(params):
+    """Decode feature 0x1004 GetStatus: [state of charge %, level flags, status, external power].
+    Devices that only know coarse levels report 0 % and a level flag."""
+    if len(params) < 3:
+        return None
+    charging = params[2] in BATTERY_ON_POWER
+    percent = params[0] or next((pct for flag, pct in UNIFIED_APPROX_PERCENT if params[1] & flag), 0)
+    if not percent:
+        return (None, True) if charging else None
+    return clamp_percent(percent), charging
+
+
+def hidpp_ping(call, dev):
+    """IRoot.GetProtocolVersion (function 1) as a ping: True when DEV is awake and in range.
+    For a sleeping or switched-off device the receiver answers error 0x09 (or 0x04)."""
+    answer = call(dev, 0x00, 0x1, b'\x00\x00\x5a')
+    return bool(answer) and not answer['error'] and answer['params'][2:3] == b'\x5a'
+
+
+def hidpp_feature_index(call, dev, feature):
+    """IRoot.GetFeature (function 0): DEV's index for FEATURE, or None when it lacks it."""
+    answer = call(dev, 0x00, 0x0, bytes([feature >> 8, feature & 0xFF]))
+    if not answer or answer['error'] or not answer['params'][:1] or answer['params'][0] == 0:
+        return None
+    return answer['params'][0]
+
+
+def hidpp_battery(call, dev):
+    """Return (percent, charging) from DEV's feature 0x1000 or 0x1004, or None.
+    The percent is None while a device charges without reporting its level."""
+    for feature, function, decode in ((FEAT_BATTERY_STATUS, 0x0, battery_status_reading),
+                                      (FEAT_UNIFIED_BATTERY, 0x1, unified_battery_reading)):
+        index = hidpp_feature_index(call, dev, feature)
+        if index is None:
             continue
-        if frame['error'] and frame['orig_feat'] == feat and frame['seq'] == seq:
-            return frame
-        if not frame['error'] and frame['feat'] == feat and frame['sub'] == sub and frame['seq'] == seq:
-            return frame
+        answer = call(dev, index, function)
+        if answer and not answer['error']:
+            reading = decode(answer['params'])
+            if reading:
+                return reading
     return None
 
 
-def _hidpp_exchange_register(hid, handle, register, params, timeout_ms=250, deadline_ms=800):
-    """HID++ 1.0 register read: the third byte IS the register address (no seq nibble).
-    Writes report 0x10 and reads the long (0x11) response; returns it, or None on timeout."""
-    request = bytes([0x10, 0xFF, 0x83, register & 0xFF]) + (bytes(params) + b'\x00\x00\x00')[:3]
-    if hid.write(handle, HIDPP_REPORT_SHORT, request) < 0:
-        return None
-    deadline = time.monotonic() + deadline_ms / 1000.0
-    while time.monotonic() < deadline:
-        data = hid.read(handle, HIDPP_REPORT_LONG, timeout_ms)
-        if len(data) >= 7 and data[0] == 0x11 and data[1] == 0xFF and data[2] == 0x83 and data[3] == register:
-            return bytes(data)
-    return None
+def receiver_pairings(read_info, product_id):
+    """List the devices paired with a receiver, from its 0xB5 registers.
+    READ_INFO(sub_register, param) returns an answer's bytes (sub-register echo first),
+    or None for an error answer such as an empty slot.
+    Returns [{'slot', 'wpid', 'kind', 'serial', 'name'}]."""
+    pairings = []
+    for slot in LOGI_SLOTS:
+        if product_id in LOGI_BOLT_PIDS:
+            info = read_info(0x50 + slot, 0)
+            if not info or len(info) < 8:
+                continue
+            wpid, kind, serial = info[3] << 8 | info[2], info[1] & 0x0F, info[4:8].hex()
+            name = read_info(0x60 + slot, 1) or b''
+            name = name[3:3 + min(14, name[2])] if len(name) > 3 else b''
+        else:
+            info = read_info(0x20 + slot - 1, 0)
+            if not info or len(info) < 8:
+                continue
+            wpid, kind = info[3] << 8 | info[4], info[7] & 0x0F
+            serial = (read_info(0x30 + slot - 1, 0) or b'')[1:5].hex()
+            name = read_info(0x40 + slot - 1, 0) or b''
+            name = name[2:2 + name[1]] if len(name) > 2 else b''
+        pairings.append({'slot': slot, 'wpid': wpid, 'kind': kind, 'serial': serial,
+                         'name': name.decode('ascii', errors='replace').strip('\x00 ')})
+    return pairings
 
 
-def hidpp_get_feature_index(exchange, slot, feature, seq=HIDPP_SEQ):
-    """Return the device's feature index for FEATURE (0x1000/0x1004), or None if unsupported."""
-    resp = exchange(slot, 0x00, 0x01, [feature >> 8, feature & 0xFF, 0x00])
-    if not resp or resp['error'] or not resp['params'] or resp['params'][0] == 0:
-        return None
-    return resp['params'][0]
+def logi_cache_key(product_id, pairing):
+    """Identify a paired device across runs by its wpid and serial (the slot as a fallback)."""
+    if pairing.get('serial'):
+        return f"{pairing['wpid']:04x}-{pairing['serial']}"
+    return f"{product_id:04x}-{pairing['slot']}-{pairing['wpid']:04x}"
 
 
-def hidpp_ping(exchange, slot, seq=HIDPP_SEQ):
-    """Return True when the slot answers IRoot GetProtocolVersion (used as a ping)."""
-    resp = exchange(slot, 0x00, 0x00, [0x00, 0x00, 0x55])
-    return bool(resp and not resp['error'])
+def format_age(seconds):
+    """Return a reading's age as `<1m', `12m', `3h' or `2d'."""
+    minutes = int(max(0, seconds) // 60)
+    if minutes < 1:
+        return '<1m'
+    if minutes < 60:
+        return f'{minutes}m'
+    if minutes < 24 * 60:
+        return f'{minutes // 60}h'
+    return f'{minutes // (24 * 60)}d'
 
 
-def hidpp_battery_level(exchange, slot, seq=HIDPP_SEQ):
-    """Return (percent, charging) from feature 0x1000 or 0x1004, or None."""
-    idx = hidpp_get_feature_index(exchange, slot, FEAT_BATTERY_LEVEL_1000, seq)
-    if idx:
-        resp = exchange(slot, idx, 0x01, b'\x00\x00\x00')
-        if resp and not resp['error'] and len(resp['params']) >= 3:
-            level = clamp_percent(resp['params'][0])
-            if level is not None:
-                status = resp['params'][2]
-                return level, status in (1, 2)  # recharging / fully charged
-    idx = hidpp_get_feature_index(exchange, slot, FEAT_BATTERY_UNIFIED_1004, seq)
-    if idx:
-        resp = exchange(slot, idx, 0x01, b'\x00\x00\x00')
-        if resp and not resp['error'] and len(resp['params']) >= 2:
-            level = clamp_percent(resp['params'][0])
-            if level is not None:
-                status = resp['params'][1] & 0x07
-                return level, status in (1, 2)
-    return None
+def load_logi_cache(path=LOGI_CACHE):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
-def hidpp_device_name(hid, handle, slot):
-    """Return the device's marketing name via the HID++ 1.0 0xB5 register, or None."""
-    resp = _hidpp_exchange_register(hid, handle, 0xB5, [0x40 + slot - 1, 0x00])
-    if not resp or len(resp) < 6 or not resp[4]:
-        return None
-    return resp[5:5 + resp[4]].decode('ascii', errors='replace').strip() or None
+def save_logi_cache(cache, path=LOGI_CACHE):
+    """Write CACHE atomically into a private directory; failures are ignored."""
+    path = Path(path)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}')
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(cache, indent=1, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
-def query_logitech_hidpp_devices(backend=None, receivers=None):
-    """Query every paired device on every Logitech Unifying/Bolt receiver for its battery.
-    Returns a list of peripheral dicts; empty when nothing answers."""
+# ---- Logitech receiver queries ----
+
+def _logi_call(hid, device):
+    """Return call(dev, feat, func, params) -> answer, for HID++ 2.0 requests through DEVICE."""
+    def call(dev, feat, func, params=b''):
+        return hidpp_request(hid, device, hidpp_short(dev, feat, func, HIDPP_SW_ID, params))
+    return call
+
+
+def _receiver_info_reader(hid, device):
+    """Return read_info(sub_register, param) for receiver_pairings(). It raises
+    TimeoutError when the receiver does not answer at all, so a wedged one is skipped."""
+    def read_info(sub_register, param=0):
+        request = hidpp10_register_read(REG_RECEIVER_INFO, [sub_register, param])
+        answer = hidpp_request(hid, device, request, timeout_ms=300)
+        if answer is None:
+            raise TimeoutError(f'receiver did not answer register 0xB5/0x{sub_register:02x}')
+        return None if answer['error'] else answer['params']
+    return read_info
+
+
+def query_logitech_hidpp_devices(backend=None, receivers=None, cache_path=LOGI_CACHE, now=None):
+    """Battery of every device paired with a plugged-in Logitech Unifying/Bolt receiver.
+    A device that answers is read live and its reading cached; one that is asleep shows
+    its cached reading (detail `asleep · 3h ago'); one never read yet is left out. A
+    device charging without reporting its level comes back with percent None."""
     if backend is None:
         try:
             backend = _LogiIOKit()
         except Exception:
             return []
-    receivers = receivers if receivers is not None else backend.enumerate_receivers()
-
-    found = []
-    for index, receiver in enumerate(receivers):
-        device = receiver['device']
+    try:
+        receivers = backend.enumerate_receivers() if receivers is None else receivers
+    except Exception:
+        return []
+    if not receivers:
+        return []
+    now = time.time() if now is None else now
+    cache = load_logi_cache(cache_path)
+    found, changed = [], False
+    for receiver in receivers:
+        device, product_id = receiver['device'], receiver['product_id']
         try:
-            opened = backend.open(device)
+            if backend.open(device) != 0:
+                continue
         except Exception:
-            opened = False
-        if not opened:
             continue
-
-        def exchange(dev, feat, sub, params, _h=device, _hid=backend):
-            return _hidpp_exchange(_hid, _h, dev, feat, sub, HIDPP_SEQ, params)
-
-        receiver_key = f"{receiver['product_id']:04x}-{index + 1}"
-        for slot in range(1, 7):
+        try:
+            call = _logi_call(backend, device)
             try:
-                if not hidpp_ping(exchange, slot):
-                    continue
-                battery = hidpp_battery_level(exchange, slot)
-                if battery is None:
-                    continue
-                percent, charging = battery
-                name = hidpp_device_name(backend, device, slot) or f"Logitech slot {slot}"
+                pairings = receiver_pairings(_receiver_info_reader(backend, device), product_id)
+            except Exception:
+                pairings = []
+            for pairing in pairings:
+                try:
+                    reading = hidpp_battery(call, pairing['slot']) if hidpp_ping(call, pairing['slot']) else None
+                except Exception:
+                    reading = None
+                key = logi_cache_key(product_id, pairing)
+                name = pairing['name'] or f"Logitech device {pairing['slot']}"
+                if reading:
+                    percent, charging = reading
+                    if percent is not None:  # keep the last known level while it charges
+                        cache[key] = {'name': name, 'percent': percent, 'charging': charging, 'at': now}
+                        changed = True
+                    detail = 'USB dongle'
+                else:
+                    entry = cache.get(key) if isinstance(cache.get(key), dict) else {}
+                    percent, at = clamp_percent(entry.get('percent')), entry.get('at')
+                    if percent is None or isinstance(at, bool) or not isinstance(at, (int, float)):
+                        continue
+                    charging, detail = False, f'asleep · {format_age(now - at)} ago'
                 found.append({
                     'name': name,
-                    'address': f"logi-hidpp-{receiver_key}-{slot}",
-                    'category': infer_category(name),
+                    'address': f'logi-hidpp-{key}',
+                    'category': DEVICE_KIND_CATEGORY.get(pairing['kind']) or infer_category(name),
                     'percent': percent,
                     'charging': charging,
-                    'detail': 'USB dongle',
+                    'detail': detail,
                 })
+        finally:
+            try:
+                backend.close(device)
             except Exception:
-                continue
-        try:
-            backend.close(device)
-        except Exception:
-            pass
+                pass
+    if changed:
+        save_logi_cache(cache, cache_path)
     return found
 
 
-def logitech_hidpp_hint():
-    """Return a user-facing hint when the USB-dongle battery backend is unavailable, else ''."""
+def refresh_logitech_cache(cache_path=LOGI_CACHE, max_age=LOGI_REFRESH_SECONDS, now=None):
+    """Re-read the USB-receiver devices into the cache unless it is under MAX_AGE seconds
+    old. The bar's routine update calls this, so the popup has a recent reading even
+    when the device is asleep by the time it opens."""
+    now = time.time() if now is None else now
     try:
-        _LogiIOKit()
-        return ''
-    except Exception:
-        return 'USB-dongle devices hidden: grant SketchyBar Input Monitoring (Logitech HID++ interface)'
+        if now - Path(cache_path).stat().st_mtime < max_age:
+            return
+    except OSError:
+        pass
+    query_logitech_hidpp_devices(cache_path=cache_path, now=now)
 
 
 def logi_debug():
-    """Print the state of the Logitech USB-dongle battery backend, for troubleshooting."""
+    """Print what the USB-receiver battery backend sees, for troubleshooting (read-only)."""
     try:
         backend = _LogiIOKit()
     except Exception as error:
         print(f'IOKit backend failed to initialise: {error!r}')
         return
     receivers = backend.enumerate_receivers()
-    print(f'Unifying/Bolt vendor interfaces found: {len(receivers)}')
+    print(f'Unifying/Bolt receivers found: {len(receivers)}')
     if not receivers:
-        print('(is the dongle plugged in?)')
+        print('(is the receiver plugged in?)')
         return
-def logi_debug():
-    """Print the state of the Logitech USB-dongle battery backend, for troubleshooting."""
-    try:
-        backend = _LogiIOKit()
-    except Exception as error:
-        print(f'IOKit backend failed to initialise: {error!r}')
-        return
-    receivers = backend.enumerate_receivers()
-    print(f'Unifying/Bolt vendor interfaces found: {len(receivers)}')
-    if not receivers:
-        print('(is the dongle plugged in?)')
-        return
-    for index, receiver in enumerate(receivers):
-        device = receiver['device']
-        print(f"receiver {index + 1}: pid=0x{receiver['product_id']:04x}")
-        try:
-            rc = backend.open_rc(device)
-        except Exception as error:
-            rc = None
-            print(f'  open: exception {error!r}')
+    cache = load_logi_cache()
+    for number, receiver in enumerate(receivers, 1):
+        device, product_id = receiver['device'], receiver['product_id']
+        rc = backend.open(device)
+        print(f'receiver {number}: pid=0x{product_id:04x} open=0x{rc & 0xFFFFFFFF:08x}')
         if rc != 0:
-            print(f'  open: IOReturn=0x{rc & 0xFFFFFFFF:08x} (busy or no permission)')
             continue
-
-        def probe_slot(slot):
-            request = hidpp_short(slot, 0x00, 0x00, HIDPP_SEQ, [0x00, 0x00, 0x55])
-            wrc = backend.write(device, HIDPP_REPORT_SHORT, request)
-            frc = backend.write_feature(device, HIDPP_REPORT_SHORT, request) if wrc != 0 else 0
-            zrc = backend.write_feature(device, 0, request) if wrc != 0 and frc != 0 else 0
-            print(f'  slot {slot}: output=0x{wrc & 0xFFFFFFFF:08x} feature=0x{frc & 0xFFFFFFFF:08x} id0=0x{zrc & 0xFFFFFFFF:08x}', end='')
-            if wrc != 0 and frc != 0 and zrc != 0:
-                print(' (write failed on all three forms)')
-                return
-            used = 'feature' if wrc != 0 and frc == 0 else ('id0' if zrc == 0 and wrc != 0 and frc != 0 else 'output')
-            deadline = time.monotonic() + 0.8
-            seen = []
-            while time.monotonic() < deadline:
-                frame = backend.read(device, HIDPP_REPORT_SHORT, 300)
-                if not frame:
-                    continue
-                seen.append(frame.hex())
-                parsed = parse_hidpp_frame(frame)
-                if parsed and parsed['dev'] == slot and parsed['feat'] == 0x00 and \
-                        parsed['sub'] == 0x00 and parsed['seq'] == HIDPP_SEQ and not parsed['error']:
-                    print(f' ping OK ({used})')
-                    return
-            print(f' no answer' + (f' (raw frames: {seen})' if seen else ''))
-
-        for slot in range(1, 7):
-            probe_slot(slot)
-        backend.close(device)
+        try:
+            call = _logi_call(backend, device)
+            try:
+                pairings = receiver_pairings(_receiver_info_reader(backend, device), product_id)
+            except TimeoutError as error:
+                print(f'  {error}')
+                continue
+            if not pairings:
+                print('  no paired devices')
+            for pairing in pairings:
+                slot = pairing['slot']
+                ping = call(slot, 0x00, 0x1, b'\x00\x00\x5a')
+                if ping is None:
+                    state = 'no answer'
+                elif ping['error']:
+                    state = f"unreachable, error 0x{ping['code']:02x}" + (
+                        ' (asleep or off: move it and retry)' if ping['code'] in (0x04, 0x09) else '')
+                else:
+                    state = f"awake, HID++ {ping['params'][0]}.{ping['params'][1]}"
+                print(f"  slot {slot}: {pairing['name'] or '?'} (wpid {pairing['wpid']:04x}, "
+                      f"kind {pairing['kind']}, serial {pairing['serial'] or '?'}): {state}")
+                if ping and not ping['error']:
+                    battery = hidpp_battery(call, slot)
+                    if battery is None:
+                        print('    battery: no level (no 0x1000/0x1004 feature, or no answer)')
+                    else:
+                        level = 'level unknown' if battery[0] is None else f'{battery[0]}%'
+                        print(f"    battery: {level}{', charging' if battery[1] else ''}")
+                entry = cache.get(logi_cache_key(product_id, pairing))
+                if isinstance(entry, dict) and isinstance(entry.get('at'), (int, float)):
+                    print(f"    cached: {entry.get('percent')}% from "
+                          f"{format_age(time.time() - entry['at'])} ago")
+        finally:
+            backend.close(device)
 
 
 # ---- Live system runners ----

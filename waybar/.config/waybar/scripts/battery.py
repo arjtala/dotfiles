@@ -24,7 +24,8 @@ def device_row(device):
     glyph = power.device_icon(device.get('category'))
     detail = device.get('detail') or ''
     name = f"{device['name']} ({detail})" if detail else device['name']
-    pct_str = f"{power.BOLT_ICON} {device['percent']}%" if device.get('charging') else f"{device['percent']}%"
+    pct = '' if device['percent'] is None else f"{device['percent']}%"  # None: charging, level unknown
+    pct_str = f"{power.BOLT_ICON} {pct}".rstrip() if device.get('charging') else pct
     state = 'normal' if device.get('charging') else power.level_state(device['percent'])
     return glyph, name, pct_str, state
 

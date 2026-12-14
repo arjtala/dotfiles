@@ -212,6 +212,93 @@ class PowerParseTests(unittest.TestCase):
             self.assertEqual(power.bar_summary(laptop_host), ('\uf242', '50% · 2h 00m', 'normal'))
 
 
+class LogitechHidppTests(unittest.TestCase):
+    """HID++ framing and the receiver/dongle battery query, with a scripted fake backend."""
+
+    def test_frame_roundtrip_and_error_parsing(self):
+        frame = power.hidpp_short(0x01, 0x05, 0x01, 0x0A, b'\x10\x00\x00')
+        self.assertEqual(frame, bytes([0x10, 0x01, 0x05, 0x1A, 0x10, 0x00, 0x00]))
+        ok = power.parse_hidpp_frame(frame)
+        self.assertEqual((ok['dev'], ok['feat'], ok['sub'], ok['seq'], ok['error']), (1, 5, 1, 0x0A, False))
+        err = power.parse_hidpp_frame(bytes([0x10, 0x01, 0x8F, 0x0A, 0x01, 0x00, 0x00]))
+        self.assertTrue(err['error'])
+        self.assertEqual((err['orig_feat'], err['code'], err['seq']), (0, 1, 0x0A))
+        self.assertIsNone(power.parse_hidpp_frame(b''))
+        self.assertIsNone(power.parse_hidpp_frame(bytes([0x99, 1, 2, 3, 4, 5, 6])))
+
+    def test_dongle_battery_query_with_fake_receiver(self):
+        """Script a fake receiver: slot 1 = MX Ergo (0x1000), slot 2 = MX Master (0x1004),
+        slots 3-6 empty. Verifies the whole ping -> feature-index -> battery -> name path."""
+        seq = power.HIDPP_SEQ
+
+        def short(dev, feat, sub, params=b'\x00\x00\x00'):
+            return power.hidpp_short(dev, feat, sub, seq, params)
+
+        responses = {
+            # ping slot 1 and slot 2 (IRoot GetProtocolVersion: feat 0x00, third byte 0x0A)
+            (1, 0x00, 0x0A, b'\x00\x00\x55'): short(1, 0, 0, b'\x00\x00\x55'),
+            (2, 0x00, 0x0A, b'\x00\x00\x55'): short(2, 0, 0, b'\x00\x00\x55'),
+            # slot 1: feature index for 0x1000 -> idx 5, battery 82% charging (status 1)
+            (1, 0x00, 0x1A, b'\x10\x00\x00'): short(1, 0, 1, b'\x05\x00\x00'),
+            (1, 0x05, 0x1A, b'\x00\x00\x00'): short(1, 5, 1, bytes([82, 0, 1])),
+            # slot 2: no 0x1000 (error), 0x1004 -> idx 3, battery 64% discharging (status 0)
+            (2, 0x00, 0x1A, b'\x10\x00\x00'): power.hidpp_short(2, 0x8F, 0x0, seq, b'\x01\x00\x00'),
+            (2, 0x00, 0x1A, b'\x10\x04\x00'): short(2, 0, 1, b'\x03\x00\x00'),
+            (2, 0x03, 0x1A, b'\x00\x00\x00'): short(2, 3, 1, bytes([64, 0, 0])),
+            # names: slot 1 long response 'MX Ergo', slot 2 long response 'MX Master 3'
+            (0xFF, 0x83, 0xB5, b'\x40\x00\x00'): bytes([0x11, 0xFF, 0x83, 0xB5, 7]) + b'MX Ergo' + b'\x00' * 8,
+            (0xFF, 0x83, 0xB5, b'\x41\x00\x00'): bytes([0x11, 0xFF, 0x83, 0xB5, 11]) + b'MX Master 3' + b'\x00' * 4,
+        }
+
+        class FakeHid:
+            def __init__(self):
+                self.writes = []
+                self.pending = b''
+
+            def open_path(self, path):
+                return 1
+
+            def write(self, handle, data):
+                self.writes.append(data)
+                # key on raw third byte (register reads don't use the seq nibble)
+                self.pending = responses.get((data[1], data[2], data[3], bytes(data[4:7])),
+                                             responses.get((data[1], data[2], data[3]), b''))
+                return 0
+
+            def read(self, handle, timeout_ms=250):
+                pending, self.pending = self.pending, b''
+                return pending
+
+            def close(self, handle):
+                pass
+
+            def enumerate_receivers(self):
+                return [{'path': b'/dev/receiver0', 'product_id': 0xC52B}]
+
+        devices = power.query_logitech_hidpp_devices(hid=FakeHid())
+        self.assertEqual(
+            [(d['name'], d['category'], d['percent'], d['charging']) for d in devices],
+            [('MX Ergo', 'mouse', 82, True), ('MX Master 3', 'mouse', 64, False)],
+        )
+        self.assertTrue(all(d['address'].startswith('logi-hidpp-c52b-') for d in devices))
+
+    def test_no_hidapi_or_no_receivers_returns_empty_and_hint_mentions_brew(self):
+        self.assertEqual(power.query_logitech_hidpp_devices(libpath=None, hid=None, receivers=[]), [])
+        with mock.patch.object(power, '_find_hidapi', return_value=None):
+            hint = power.logitech_hidpp_hint()
+            self.assertIn('brew install hidapi', hint)
+        with mock.patch.object(power, '_find_hidapi', return_value='/opt/homebrew/lib/libhidapi.dylib'):
+            self.assertEqual(power.logitech_hidpp_hint(), '')
+
+    def test_dongle_devices_merge_with_bluetooth_devices(self):
+        merged = power.merge_devices(
+            [{'name': 'ArjPad', 'address': '1C:36:BB:07:A1:79', 'category': 'trackpad', 'percent': 96, 'charging': False}],
+            [{'name': 'MX Ergo', 'address': 'logi-hidpp-c52b-0001-1', 'category': 'mouse', 'percent': 82,
+              'charging': True, 'detail': 'USB dongle'}],
+        )
+        self.assertEqual([(d['name'], d['percent']) for d in merged], [('ArjPad', 96), ('MX Ergo', 82)])
+
+
 class SketchyBarPopupTests(unittest.TestCase):
     def test_popup_registers_battery_so_other_popups_close_it(self):
         with mock.patch.object(popup, 'is_open', return_value=False), \

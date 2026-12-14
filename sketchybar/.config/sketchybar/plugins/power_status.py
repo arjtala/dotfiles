@@ -8,13 +8,15 @@ Discovers:
       * Laptop on AC hold:  percentage, plug icon
       * Desktop (no system battery): always-on AC (`kind == 'ac'`), plug icon + `AC'
   - Connected peripherals (`devices`):
-      * macOS: `ioreg -a -r -k BatteryPercent -d 1' (Magic Trackpad, BLE mice/keyboards)
+      * macOS: `ioreg -r -k BatteryPercent -d 1' (Magic Trackpad, BLE mice/keyboards)
                plus `system_profiler SPBluetoothDataType -json' (AirPods, headsets, etc.)
+               plus HID++ 2.0 battery queries to Logitech Unifying/Bolt USB dongles via libhidapi
       * Linux: `/sys/class/power_supply/*' (`scope == Device' / `hid-*', covering both
                Bluetooth and Logitech HID++ Unifying/Bolt devices) plus `upower -d'
 
 Compatible with Python 3.9+ (macOS system python3) with no third-party dependencies.
 """
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import time
 
 IOREG = '/usr/sbin/ioreg'
 PMSET = '/usr/bin/pmset'
@@ -526,6 +529,271 @@ def parse_linux_upower(text):
     return peripherals
 
 
+# ---- Logitech Unifying / Bolt USB receivers (HID++ 2.0 battery queries) ----
+#
+# macOS exposes BatteryPercent only for Bluetooth HID devices. Logitech mice and
+# trackballs on the little Unifying (046d:c52b) or Bolt (046d:c548) USB dongles
+# look like plain wired USB mice to the OS, so the battery has to be asked over
+# HID++ directly, the same way Solaar does on Linux. Requires libhidapi
+# (`brew install hidapi`) and, on some machines, Input Monitoring permission
+# for the process that runs the query (SketchyBar).
+
+LOGITECH_VENDOR_ID = 0x046D
+LOGI_RECEIVER_PIDS = (0xC52B, 0xC548)  # Unifying, Bolt
+HIDPP_USAGE_PAGE = 0xFF00
+HIDPP_SHORT_LEN = 7
+HIDPP_SEQ = 0x0A  # our marker nibble; responses echo it back
+FEAT_BATTERY_LEVEL_1000 = 0x1000  # BatteryUnifiedLevelStatus (MX Ergo and most 2.0 devices)
+FEAT_BATTERY_UNIFIED_1004 = 0x1004  # UnifiedBattery (newer Bolt devices)
+
+
+def _find_hidapi():
+    """Return the path of libhidapi, or None when it is not installed."""
+    import ctypes.util
+    for candidate in (
+        ctypes.util.find_library('hidapi'),
+        '/opt/homebrew/lib/libhidapi.dylib',
+        '/usr/local/lib/libhidapi.dylib',
+    ):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
+
+
+class _HidDeviceInfo(ctypes.Structure):
+    pass
+
+
+_HidDeviceInfo._fields_ = [
+    ('path', ctypes.c_char_p),
+    ('vendor_id', ctypes.c_uint16),
+    ('product_id', ctypes.c_uint16),
+    ('serial_number', ctypes.c_void_p),
+    ('release_number', ctypes.c_uint16),
+    ('manufacturer_string', ctypes.c_void_p),
+    ('product_string', ctypes.c_void_p),
+    ('usage_page', ctypes.c_uint16),
+    ('usage', ctypes.c_uint16),
+    ('interface_number', ctypes.c_int),
+    ('interface_class', ctypes.c_int),
+    ('interface_subclass', ctypes.c_int),
+    ('interface_protocol', ctypes.c_int),
+    ('next', ctypes.POINTER(_HidDeviceInfo)),
+]
+
+
+class _LogiHid:
+    """Thin ctypes wrapper over libhidapi for the receiver's vendor-specific interface."""
+
+    def __init__(self, libpath):
+        self.lib = ctypes.CDLL(libpath)
+        self.lib.hid_init()
+        self.lib.hid_write.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+        self.lib.hid_read_timeout.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_int]
+
+    def enumerate_receivers(self):
+        self.lib.hid_enumerate.restype = ctypes.POINTER(_HidDeviceInfo)
+        head = self.lib.hid_enumerate(LOGITECH_VENDOR_ID, 0)
+        receivers, seen, node = [], set(), head
+        while node:
+            info = node.contents
+            if info.usage_page == HIDPP_USAGE_PAGE and info.product_id in LOGI_RECEIVER_PIDS and info.path not in seen:
+                seen.add(info.path)
+                receivers.append({'path': info.path, 'product_id': info.product_id})
+            node = info.next
+        if head:
+            self.lib.hid_free_enumeration(head)
+        return receivers
+
+    def open_path(self, path):
+        return self.lib.hid_open_path(path)
+
+    def write(self, handle, data):
+        return self.lib.hid_write(handle, bytes(data), len(data))
+
+    def read(self, handle, timeout_ms=300):
+        buf = (ctypes.c_uint8 * 32)()
+        n = self.lib.hid_read_timeout(handle, buf, 32, int(timeout_ms))
+        return bytes(buf[:n]) if n > 0 else b''
+
+    def close(self, handle):
+        self.lib.hid_close(handle)
+
+    def shutdown(self):
+        self.lib.hid_exit()
+
+
+# ---- HID++ framing (pure, unit-tested) ----
+
+def hidpp_short(dev, feat, sub, seq, params=b'\x00\x00\x00'):
+    """Build a 7-byte HID++ 2.0 short message."""
+    params = (bytes(params) + b'\x00\x00\x00')[:3]
+    return bytes([0x10, dev & 0xFF, feat & 0xFF, ((sub & 0x0F) << 4) | (seq & 0x0F)]) + params
+
+
+def parse_hidpp_frame(data):
+    """Parse one HID++ frame into {dev, feat, sub, seq, params, error, orig_feat, code, raw} or None.
+    Error frames (feature 0x8F) carry the original feature in the high nibble of byte 3
+    and the error code in byte 4."""
+    if not data or len(data) < 7 or data[0] not in (0x10, 0x11):
+        return None
+    feat = data[2]
+    if feat == 0x8F:
+        return {'dev': data[1], 'feat': feat, 'sub': data[3] >> 4, 'seq': data[3] & 0x0F,
+                'params': bytes(data[4:]), 'error': True, 'orig_feat': data[3] >> 4,
+                'code': data[4], 'raw': bytes(data)}
+    return {'dev': data[1], 'feat': feat, 'sub': data[3] >> 4, 'seq': data[3] & 0x0F,
+            'params': bytes(data[4:]), 'error': False, 'orig_feat': None, 'code': 0, 'raw': bytes(data)}
+
+
+def _hidpp_exchange(hid, handle, dev, feat, sub, seq, params, timeout_ms=250, deadline_ms=800):
+    """Write one request and return the matching response dict, or None on timeout."""
+    if hid.write(handle, hidpp_short(dev, feat, sub, seq, params)) < 0:
+        return None
+    deadline = time.monotonic() + deadline_ms / 1000.0
+    while time.monotonic() < deadline:
+        frame = parse_hidpp_frame(hid.read(handle, timeout_ms))
+        if not frame or frame['dev'] != dev:
+            continue
+        if frame['error'] and frame['orig_feat'] == feat and frame['seq'] == seq:
+            return frame
+        if not frame['error'] and frame['feat'] == feat and frame['sub'] == sub and frame['seq'] == seq:
+            return frame
+    return None
+
+
+def _hidpp_exchange_register(hid, handle, register, params, timeout_ms=250, deadline_ms=800):
+    """HID++ 1.0 register read: the third byte IS the register address (no seq nibble).
+    Returns the matching long response, or None on timeout."""
+    request = bytes([0x10, 0xFF, 0x83, register & 0xFF]) + (bytes(params) + b'\x00\x00\x00')[:3]
+    if hid.write(handle, request) < 0:
+        return None
+    deadline = time.monotonic() + deadline_ms / 1000.0
+    while time.monotonic() < deadline:
+        data = hid.read(handle, timeout_ms)
+        if len(data) >= 7 and data[0] == 0x11 and data[1] == 0xFF and data[2] == 0x83 and data[3] == register:
+            return bytes(data)
+    return None
+
+
+def _hidpp_exchange(hid, handle, dev, feat, sub, seq, params, timeout_ms=250, deadline_ms=800):
+    """Write one request and return the matching response dict, or None on timeout."""
+    if hid.write(handle, hidpp_short(dev, feat, sub, seq, params)) < 0:
+        return None
+    deadline = time.monotonic() + deadline_ms / 1000.0
+    while time.monotonic() < deadline:
+        frame = parse_hidpp_frame(hid.read(handle, timeout_ms))
+        if not frame or frame['dev'] != dev:
+            continue
+        if frame['error'] and frame['orig_feat'] == feat and frame['seq'] == seq:
+            return frame
+        if not frame['error'] and frame['feat'] == feat and frame['sub'] == sub and frame['seq'] == seq:
+            return frame
+    return None
+
+
+def hidpp_get_feature_index(exchange, slot, feature, seq=HIDPP_SEQ):
+    """Return the device's feature index for FEATURE (0x1000/0x1004), or None if unsupported."""
+    resp = exchange(slot, 0x00, 0x01, [feature >> 8, feature & 0xFF, 0x00])
+    if not resp or resp['error'] or not resp['params'] or resp['params'][0] == 0:
+        return None
+    return resp['params'][0]
+
+
+def hidpp_ping(exchange, slot, seq=HIDPP_SEQ):
+    """Return True when the slot answers IRoot GetProtocolVersion (used as a ping)."""
+    resp = exchange(slot, 0x00, 0x00, [0x00, 0x00, 0x55])
+    return bool(resp and not resp['error'])
+
+
+def hidpp_battery_level(exchange, slot, seq=HIDPP_SEQ):
+    """Return (percent, charging) from feature 0x1000 or 0x1004, or None."""
+    idx = hidpp_get_feature_index(exchange, slot, FEAT_BATTERY_LEVEL_1000, seq)
+    if idx:
+        resp = exchange(slot, idx, 0x01, b'\x00\x00\x00')
+        if resp and not resp['error'] and len(resp['params']) >= 3:
+            level = clamp_percent(resp['params'][0])
+            if level is not None:
+                status = resp['params'][2]
+                return level, status in (1, 2)  # recharging / fully charged
+    idx = hidpp_get_feature_index(exchange, slot, FEAT_BATTERY_UNIFIED_1004, seq)
+    if idx:
+        resp = exchange(slot, idx, 0x01, b'\x00\x00\x00')
+        if resp and not resp['error'] and len(resp['params']) >= 2:
+            level = clamp_percent(resp['params'][0])
+            if level is not None:
+                status = resp['params'][1] & 0x07
+                return level, status in (1, 2)
+    return None
+
+
+def hidpp_device_name(hid, handle, slot):
+    """Return the device's marketing name via the HID++ 1.0 0xB5 register, or None."""
+    resp = _hidpp_exchange_register(hid, handle, 0xB5, [0x40 + slot - 1, 0x00])
+    if not resp or len(resp) < 6 or not resp[4]:
+        return None
+    return resp[5:5 + resp[4]].decode('ascii', errors='replace').strip() or None
+
+
+def query_logitech_hidpp_devices(libpath=None, hid=None, receivers=None):
+    """Query every paired device on every Logitech Unifying/Bolt receiver for its battery.
+    Returns a list of peripheral dicts; empty when libhidapi is missing or nothing answers."""
+    if libpath is None:
+        libpath = _find_hidapi()
+    if not libpath and hid is None:
+        return []
+    hid = hid or _LogiHid(libpath)
+    receivers = receivers if receivers is not None else hid.enumerate_receivers()
+
+    found = []
+    for receiver in receivers:
+        path = receiver['path']
+        handle = None
+        try:
+            handle = hid.open_path(path)
+        except Exception:
+            handle = None
+        if not handle:
+            continue
+
+        def exchange(dev, feat, sub, params, _h=handle, _hid=hid):
+            return _hidpp_exchange(_hid, _h, dev, feat, sub, HIDPP_SEQ, params)
+
+        receiver_key = f"{receiver['product_id']:04x}-{abs(hash(path)) % 10000:04d}"
+        for slot in range(1, 7):
+            try:
+                if not hidpp_ping(exchange, slot):
+                    continue
+                battery = hidpp_battery_level(exchange, slot)
+                if battery is None:
+                    continue
+                percent, charging = battery
+                name = hidpp_device_name(hid, handle, slot) or f"Logitech slot {slot}"
+                found.append({
+                    'name': name,
+                    'address': f"logi-hidpp-{receiver_key}-{slot}",
+                    'category': infer_category(name),
+                    'percent': percent,
+                    'charging': charging,
+                    'detail': 'USB dongle',
+                })
+            except Exception:
+                continue
+        try:
+            hid.close(handle)
+        except Exception:
+            pass
+    return found
+
+
+def logitech_hidpp_hint():
+    """Return a user-facing hint when the USB-dongle battery backend is unavailable, else ''."""
+    if _find_hidapi():
+        return ''
+    return 'USB-dongle devices hidden: `brew install hidapi` (and grant Input Monitoring)'
+
+
 # ---- Live system runners ----
 
 def _run(cmd, timeout=2.5, binary=False):
@@ -547,6 +815,7 @@ def collect_macos(include_peripherals=True):
     devices = merge_devices(
         parse_macos_ioreg_peripherals(hid_text),
         parse_macos_bluetooth_profiler(bt_json),
+        query_logitech_hidpp_devices() if include_peripherals else [],
     )
     return {'host': host, 'devices': devices}
 

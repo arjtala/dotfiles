@@ -137,6 +137,9 @@ def status():
         print(f'  {device_row_text(dev)}')
     if not snap['devices']:
         print('  (no connected peripheral batteries)')
+    hint = power.logitech_hidpp_hint()
+    if hint:
+        print(f'hint:  {hint}')
 
 
 def main():

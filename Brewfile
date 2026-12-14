@@ -50,7 +50,6 @@ brew "gh"
 brew "sketchybar"
 brew "media-control"               # Now Playing, for the SketchyBar item and Emacs
 brew "spotify_player"              # Spotify client; config is the spotify-player package
-brew "hidapi"                     # SketchyBar battery popup: HID++ battery over Logitech USB dongles
 
 # Window manager + terminal
 cask "nikitabobko/tap/aerospace"

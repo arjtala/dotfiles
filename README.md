@@ -1,12 +1,14 @@
 # dotfiles
 
-Personal config for macOS and Linux. Each tool's keybindings live in its own
-README:
+Personal config for macOS and Linux. Each tool's keybindings and notes live in
+its own README:
 
 | Tool | README |
 | --- | --- |
 | AeroSpace (macOS tiling WM) | [aerospace/README.md](aerospace/README.md) |
 | sway (Linux/Wayland tiling WM) | [sway/README.md](sway/README.md) |
+| SketchyBar (macOS bar, started by AeroSpace) | [helpers](#sketchybar-helpers-macos), [popups](#sketchybar-popups-macos) below |
+| Waybar (Linux bar, run by sway) | [waybar/README.md](waybar/README.md) |
 | tmux | [tmux/README.md](tmux/README.md) |
 | Emacs | [emacs/.config/emacs/README.md](emacs/.config/emacs/README.md) (submodule) |
 | Pi (coding agent) | [pi/README.md](pi/README.md) |
@@ -118,7 +120,7 @@ the athan item each minute. Tests:
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s sketchybar/tests`.
 
 The Now Playing item shows what macOS is playing, from any app — Podcasts,
-Music, Safari, spotify_player — with its title and elapsed/duration; click it
+Music, Safari, Spotify — with its title and elapsed/duration; click it
 for the whole title, the artist or show, a progress bar and the controls. For a
 podcast, back and forward skip fifteen seconds; otherwise they change track. It
 is hidden when nothing is loaded, and also once a paused item has played to the
@@ -308,10 +310,3 @@ inside it remain visible. To link packages by hand, use
 tmux plugins are included in the recursive submodule checkout; start tmux or
 reload `.tmux.conf` after linking the package. See
 [tmux/README.md](tmux/README.md#plugin-management) before updating plugins.
-
-The legacy Vim config uses Vundle, which is not a tracked submodule. To use it:
-
-```sh
-git clone https://github.com/VundleVim/Vundle.vim.git ~/.vim/bundle/Vundle.vim
-vim +PluginInstall +qall
-```

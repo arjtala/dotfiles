@@ -136,7 +136,7 @@ sketchybar --add item calendar left \
   --subscribe calendar system_woke mouse.exited.global
 
 # Now Playing: what macOS is playing, from any app -- Podcasts, Music,
-# Safari, spotify_player -- with its title and elapsed/duration, hidden when
+# Safari, Spotify -- with its title and elapsed/duration, hidden when
 # nothing is. Click for the whole title and the controls. A watcher started
 # by plugins/nowplaying.py runs `media-control stream` and triggers
 # nowplaying_update on every change, so nothing polls.

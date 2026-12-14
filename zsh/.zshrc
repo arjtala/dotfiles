@@ -1,6 +1,14 @@
 
 # [[ -o interactive ]] || exit 0
 
+# TRAMP (Emacs over ssh) logs in with TERM=dumb and waits for a plain prompt: Powerlevel10k's prompt, or anything else
+# below, makes it hang. .zshenv sees TERM=dumb first (it also serves Emacs' M-x shell), sets a plain prompt and
+# changes TERM, so the test here is its marker.
+if [[ -n $_zsh_dumb_term ]]; then
+  PS1='$ '
+  return
+fi
+
 # Enable Powerlevel10k instant prompt. Should stay close to the top of ~/.zshrc.
 # Initialization code that may require console input (password prompts, [y/n]
 # confirmations, etc.) must go above this block; everything else may go below.

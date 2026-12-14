@@ -30,6 +30,8 @@ if [[ "dumb" == $TERM ]] ; then
   unsetopt prompt_subst
   unsetopt zle
   PS1='$ '
+  # `return` only leaves this file: tell .zshrc to stop early too (not exported, so child processes don't inherit it)
+  typeset -g _zsh_dumb_term=1
   return
 else
   autoload zmv

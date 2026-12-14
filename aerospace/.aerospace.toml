@@ -51,16 +51,20 @@ outer.right = 3
 # ──────────────────────────────────────────────
 # Multi-monitor: pin workspaces to displays
 # ──────────────────────────────────────────────
-# 'built-in' = MacBook Pro screen, 'secondary' = external HDMI display.
-# When the HDMI monitor is unplugged, these fall back to the built-in one.
-# Briefly suspected during the Aug 2026 focus hunt: undocked, 'secondary'
-# matches nothing, and ws 10 looked like an attractor that swallowed focus.
-# Disabling it changed nothing -- focus still drifted to ws 10 -- and after
-# restarting AeroSpace the pin tested clean while undocked (ws 7 stays on 7,
-# ws 9 -> 9, ws 10 -> 10). The attractor was stale AeroSpace state, not this.
+# AeroSpace numbers monitors 1, 2, ... left-to-right.
+# Pin workspaces 1-2 to the left monitor (1) and 3-10 to the right monitor (2),
+# falling back to 'main' when undocked to a single display.
 [workspace-to-monitor-force-assignment]
-9 = 'secondary'
-10 = 'secondary'
+1 = 1
+2 = 1
+3 = [2, 'main']
+4 = [2, 'main']
+5 = [2, 'main']
+6 = [2, 'main']
+7 = [2, 'main']
+8 = [2, 'main']
+9 = [2, 'main']
+10 = [2, 'main']
 
 # ──────────────────────────────────────────────
 # Main mode

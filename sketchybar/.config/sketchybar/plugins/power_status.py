@@ -17,6 +17,7 @@ Discovers:
 Compatible with Python 3.9+ (macOS system python3) with no third-party dependencies.
 """
 import ctypes
+import ctypes.util
 import json
 import os
 from pathlib import Path
@@ -534,94 +535,133 @@ def parse_linux_upower(text):
 # macOS exposes BatteryPercent only for Bluetooth HID devices. Logitech mice and
 # trackballs on the little Unifying (046d:c52b) or Bolt (046d:c548) USB dongles
 # look like plain wired USB mice to the OS, so the battery has to be asked over
-# HID++ directly, the same way Solaar does on Linux. Requires libhidapi
-# (`brew install hidapi`) and, on some machines, Input Monitoring permission
-# for the process that runs the query (SketchyBar).
+# HID++ directly, the same way Solaar does on Linux. The receiver's vendor
+# interface (usage page 0xFF00) is reached with IOHIDManager's SetReport/GetReport
+# (report IDs 0x10 short / 0x11 long) using only stdlib ctypes -- no libhidapi
+# dependency. On some setups macOS asks for Input Monitoring permission for the
+# process that runs the query (SketchyBar).
 
 LOGITECH_VENDOR_ID = 0x046D
 LOGI_RECEIVER_PIDS = (0xC52B, 0xC548)  # Unifying, Bolt
 HIDPP_USAGE_PAGE = 0xFF00
-HIDPP_SHORT_LEN = 7
+HIDPP_REPORT_SHORT = 0x10
+HIDPP_REPORT_LONG = 0x11
+HIDPP_REPORT_TYPE_INPUT = 0
+HIDPP_REPORT_TYPE_OUTPUT = 1
 HIDPP_SEQ = 0x0A  # our marker nibble; responses echo it back
 FEAT_BATTERY_LEVEL_1000 = 0x1000  # BatteryUnifiedLevelStatus (MX Ergo and most 2.0 devices)
 FEAT_BATTERY_UNIFIED_1004 = 0x1004  # UnifiedBattery (newer Bolt devices)
+_KCFNUMBER_INT = 9  # kCFNumberIntType
 
 
-def _find_hidapi():
-    """Return the path of libhidapi, or None when it is not installed."""
-    import ctypes.util
-    for candidate in (
-        ctypes.util.find_library('hidapi'),
-        '/opt/homebrew/lib/libhidapi.dylib',
-        '/usr/local/lib/libhidapi.dylib',
-    ):
-        if candidate and os.path.exists(candidate):
-            return candidate
-    return None
+class _LogiIOKit:
+    """HID++ transport over IOHIDManager/IOHIDDevice, via stdlib ctypes only."""
 
+    def __init__(self):
+        self.iokit = ctypes.CDLL(ctypes.util.find_library('IOKit'))
+        self.cf = ctypes.CDLL(ctypes.util.find_library('CoreFoundation'))
+        # 64-bit framework pointers: ctypes defaults every return to a 32-bit int, which truncates them
+        for lib, name, restype in (
+            (self.iokit, 'IOHIDManagerCreate', ctypes.c_void_p),
+            (self.iokit, 'IOHIDManagerCopyDevices', ctypes.c_void_p),
+            (self.iokit, 'IOHIDDeviceGetProperty', ctypes.c_void_p),
+            (self.iokit, 'IOHIDDeviceOpen', ctypes.c_int),
+            (self.iokit, 'IOHIDDeviceSetReport', ctypes.c_int),
+            (self.iokit, 'IOHIDDeviceGetReport', ctypes.c_int),
+            (self.cf, 'CFStringCreateWithCString', ctypes.c_void_p),
+            (self.cf, 'CFNumberCreate', ctypes.c_void_p),
+            (self.cf, 'CFDictionaryCreateMutable', ctypes.c_void_p),
+            (self.cf, 'CFSetGetCount', ctypes.c_long),
+            (self.cf, 'CFNumberGetValue', ctypes.c_int),
+        ):
+            getattr(lib, name).restype = restype
+        self.iokit.IOHIDManagerCreate.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self.iokit.IOHIDManagerSetDeviceMatching.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.iokit.IOHIDManagerCopyDevices.argtypes = [ctypes.c_void_p]
+        self.iokit.IOHIDDeviceGetProperty.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.iokit.IOHIDDeviceOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self.iokit.IOHIDDeviceClose.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self.iokit.IOHIDDeviceSetReport.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_char_p, ctypes.c_long]
+        self.iokit.IOHIDDeviceGetReport.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_long), ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p]
+        self.cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        self.cf.CFNumberCreate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        self.cf.CFDictionaryCreateMutable.argtypes = [ctypes.c_void_p, ctypes.c_long,
+                                                      ctypes.c_void_p, ctypes.c_void_p]
+        self.cf.CFDictionarySetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        self.cf.CFSetGetCount.argtypes = [ctypes.c_void_p]
+        self.cf.CFSetGetValues.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        self.cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        self.mgr = self.iokit.IOHIDManagerCreate(None, 0)
 
-class _HidDeviceInfo(ctypes.Structure):
-    pass
+    def _cf_string(self, text):
+        return self.cf.CFStringCreateWithCString(None, text.encode(), 0x08000100)
 
+    def _cf_number(self, value):
+        number = ctypes.c_int(value)
+        return self.cf.CFNumberCreate(None, _KCFNUMBER_INT, ctypes.byref(number))
 
-_HidDeviceInfo._fields_ = [
-    ('path', ctypes.c_char_p),
-    ('vendor_id', ctypes.c_uint16),
-    ('product_id', ctypes.c_uint16),
-    ('serial_number', ctypes.c_void_p),
-    ('release_number', ctypes.c_uint16),
-    ('manufacturer_string', ctypes.c_void_p),
-    ('product_string', ctypes.c_void_p),
-    ('usage_page', ctypes.c_uint16),
-    ('usage', ctypes.c_uint16),
-    ('interface_number', ctypes.c_int),
-    ('interface_class', ctypes.c_int),
-    ('interface_subclass', ctypes.c_int),
-    ('interface_protocol', ctypes.c_int),
-    ('next', ctypes.POINTER(_HidDeviceInfo)),
-]
+    def _int_property(self, device, name):
+        key = self._cf_string(name)
+        prop = self.iokit.IOHIDDeviceGetProperty(device, key)
+        if not prop:
+            return None
+        value = ctypes.c_int()
+        self.cf.CFNumberGetValue(prop, _KCFNUMBER_INT, ctypes.byref(value))
+        return value.value
 
-
-class _LogiHid:
-    """Thin ctypes wrapper over libhidapi for the receiver's vendor-specific interface."""
-
-    def __init__(self, libpath):
-        self.lib = ctypes.CDLL(libpath)
-        self.lib.hid_init()
-        self.lib.hid_write.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
-        self.lib.hid_read_timeout.argtypes = [
-            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_int]
+    def _matching_dict(self):
+        matching = self.cf.CFDictionaryCreateMutable(None, 0, None, None)
+        for name, value in (('VendorID', LOGITECH_VENDOR_ID), ('PrimaryUsagePage', HIDPP_USAGE_PAGE)):
+            self.cf.CFDictionarySetValue(matching, self._cf_string(name), self._cf_number(value))
+        return matching
 
     def enumerate_receivers(self):
-        self.lib.hid_enumerate.restype = ctypes.POINTER(_HidDeviceInfo)
-        head = self.lib.hid_enumerate(LOGITECH_VENDOR_ID, 0)
-        receivers, seen, node = [], set(), head
-        while node:
-            info = node.contents
-            if info.usage_page == HIDPP_USAGE_PAGE and info.product_id in LOGI_RECEIVER_PIDS and info.path not in seen:
-                seen.add(info.path)
-                receivers.append({'path': info.path, 'product_id': info.product_id})
-            node = info.next
-        if head:
-            self.lib.hid_free_enumeration(head)
+        """Return [{'device', 'product_id'}] for every Unifying/Bolt vendor interface."""
+        self.iokit.IOHIDManagerSetDeviceMatching(self.mgr, self._matching_dict())
+        device_set = self.iokit.IOHIDManagerCopyDevices(self.mgr)
+        if not device_set:
+            return []
+        count = self.cf.CFSetGetCount(device_set)
+        devices = (ctypes.c_void_p * count)()
+        self.cf.CFSetGetValues(device_set, devices)
+        receivers = []
+        for device in devices:
+            product_id = self._int_property(device, 'ProductID')
+            if product_id in LOGI_RECEIVER_PIDS:
+                receivers.append({'device': device, 'product_id': product_id})
         return receivers
 
-    def open_path(self, path):
-        return self.lib.hid_open_path(path)
+    def open(self, device):
+        """Return True when the vendor interface opened (0 == kIOReturnSuccess)."""
+        return self.iokit.IOHIDDeviceOpen(device, 0) == 0
 
-    def write(self, handle, data):
-        return self.lib.hid_write(handle, bytes(data), len(data))
+    def open_rc(self, device):
+        """Return the raw IOReturn from IOHIDDeviceOpen, for diagnostics."""
+        return int(self.iokit.IOHIDDeviceOpen(device, 0))
 
-    def read(self, handle, timeout_ms=300):
+    def write(self, device, report_id, frame):
+        # IOHIDDeviceSetReport takes the payload without the report-ID byte
+        payload = bytes(frame[1:] if frame and frame[0] == report_id else frame)
+        return int(self.iokit.IOHIDDeviceSetReport(
+            device, HIDPP_REPORT_TYPE_OUTPUT, report_id, payload, len(payload)))
+
+    def read(self, device, report_id, timeout_ms=300):
         buf = (ctypes.c_uint8 * 32)()
-        n = self.lib.hid_read_timeout(handle, buf, 32, int(timeout_ms))
-        return bytes(buf[:n]) if n > 0 else b''
+        length = ctypes.c_long(32)
+        rc = int(self.iokit.IOHIDDeviceGetReport(
+            device, HIDPP_REPORT_TYPE_INPUT, report_id, buf, ctypes.byref(length),
+            0, int(timeout_ms), None, None))
+        if rc != 0 or length.value <= 0:
+            return b''
+        # IOHIDDeviceGetReport drops the report-ID byte; put it back for the frame parser
+        return bytes([report_id]) + bytes(buf[:length.value])
 
-    def close(self, handle):
-        self.lib.hid_close(handle)
-
-    def shutdown(self):
-        self.lib.hid_exit()
+    def close(self, device):
+        self.iokit.IOHIDDeviceClose(device, 0)
 
 
 # ---- HID++ framing (pure, unit-tested) ----
@@ -648,12 +688,12 @@ def parse_hidpp_frame(data):
 
 
 def _hidpp_exchange(hid, handle, dev, feat, sub, seq, params, timeout_ms=250, deadline_ms=800):
-    """Write one request and return the matching response dict, or None on timeout."""
-    if hid.write(handle, hidpp_short(dev, feat, sub, seq, params)) < 0:
+    """Write one short request (report 0x10) and return the matching response dict, or None."""
+    if hid.write(handle, HIDPP_REPORT_SHORT, hidpp_short(dev, feat, sub, seq, params)) < 0:
         return None
     deadline = time.monotonic() + deadline_ms / 1000.0
     while time.monotonic() < deadline:
-        frame = parse_hidpp_frame(hid.read(handle, timeout_ms))
+        frame = parse_hidpp_frame(hid.read(handle, HIDPP_REPORT_SHORT, timeout_ms))
         if not frame or frame['dev'] != dev:
             continue
         if frame['error'] and frame['orig_feat'] == feat and frame['seq'] == seq:
@@ -665,31 +705,15 @@ def _hidpp_exchange(hid, handle, dev, feat, sub, seq, params, timeout_ms=250, de
 
 def _hidpp_exchange_register(hid, handle, register, params, timeout_ms=250, deadline_ms=800):
     """HID++ 1.0 register read: the third byte IS the register address (no seq nibble).
-    Returns the matching long response, or None on timeout."""
+    Writes report 0x10 and reads the long (0x11) response; returns it, or None on timeout."""
     request = bytes([0x10, 0xFF, 0x83, register & 0xFF]) + (bytes(params) + b'\x00\x00\x00')[:3]
-    if hid.write(handle, request) < 0:
+    if hid.write(handle, HIDPP_REPORT_SHORT, request) < 0:
         return None
     deadline = time.monotonic() + deadline_ms / 1000.0
     while time.monotonic() < deadline:
-        data = hid.read(handle, timeout_ms)
+        data = hid.read(handle, HIDPP_REPORT_LONG, timeout_ms)
         if len(data) >= 7 and data[0] == 0x11 and data[1] == 0xFF and data[2] == 0x83 and data[3] == register:
             return bytes(data)
-    return None
-
-
-def _hidpp_exchange(hid, handle, dev, feat, sub, seq, params, timeout_ms=250, deadline_ms=800):
-    """Write one request and return the matching response dict, or None on timeout."""
-    if hid.write(handle, hidpp_short(dev, feat, sub, seq, params)) < 0:
-        return None
-    deadline = time.monotonic() + deadline_ms / 1000.0
-    while time.monotonic() < deadline:
-        frame = parse_hidpp_frame(hid.read(handle, timeout_ms))
-        if not frame or frame['dev'] != dev:
-            continue
-        if frame['error'] and frame['orig_feat'] == feat and frame['seq'] == seq:
-            return frame
-        if not frame['error'] and frame['feat'] == feat and frame['sub'] == sub and frame['seq'] == seq:
-            return frame
     return None
 
 
@@ -736,31 +760,30 @@ def hidpp_device_name(hid, handle, slot):
     return resp[5:5 + resp[4]].decode('ascii', errors='replace').strip() or None
 
 
-def query_logitech_hidpp_devices(libpath=None, hid=None, receivers=None):
+def query_logitech_hidpp_devices(backend=None, receivers=None):
     """Query every paired device on every Logitech Unifying/Bolt receiver for its battery.
-    Returns a list of peripheral dicts; empty when libhidapi is missing or nothing answers."""
-    if libpath is None:
-        libpath = _find_hidapi()
-    if not libpath and hid is None:
-        return []
-    hid = hid or _LogiHid(libpath)
-    receivers = receivers if receivers is not None else hid.enumerate_receivers()
+    Returns a list of peripheral dicts; empty when nothing answers."""
+    if backend is None:
+        try:
+            backend = _LogiIOKit()
+        except Exception:
+            return []
+    receivers = receivers if receivers is not None else backend.enumerate_receivers()
 
     found = []
-    for receiver in receivers:
-        path = receiver['path']
-        handle = None
+    for index, receiver in enumerate(receivers):
+        device = receiver['device']
         try:
-            handle = hid.open_path(path)
+            opened = backend.open(device)
         except Exception:
-            handle = None
-        if not handle:
+            opened = False
+        if not opened:
             continue
 
-        def exchange(dev, feat, sub, params, _h=handle, _hid=hid):
+        def exchange(dev, feat, sub, params, _h=device, _hid=backend):
             return _hidpp_exchange(_hid, _h, dev, feat, sub, HIDPP_SEQ, params)
 
-        receiver_key = f"{receiver['product_id']:04x}-{abs(hash(path)) % 10000:04d}"
+        receiver_key = f"{receiver['product_id']:04x}-{index + 1}"
         for slot in range(1, 7):
             try:
                 if not hidpp_ping(exchange, slot):
@@ -769,7 +792,7 @@ def query_logitech_hidpp_devices(libpath=None, hid=None, receivers=None):
                 if battery is None:
                     continue
                 percent, charging = battery
-                name = hidpp_device_name(hid, handle, slot) or f"Logitech slot {slot}"
+                name = hidpp_device_name(backend, device, slot) or f"Logitech slot {slot}"
                 found.append({
                     'name': name,
                     'address': f"logi-hidpp-{receiver_key}-{slot}",
@@ -781,7 +804,7 @@ def query_logitech_hidpp_devices(libpath=None, hid=None, receivers=None):
             except Exception:
                 continue
         try:
-            hid.close(handle)
+            backend.close(device)
         except Exception:
             pass
     return found
@@ -789,9 +812,49 @@ def query_logitech_hidpp_devices(libpath=None, hid=None, receivers=None):
 
 def logitech_hidpp_hint():
     """Return a user-facing hint when the USB-dongle battery backend is unavailable, else ''."""
-    if _find_hidapi():
+    try:
+        _LogiIOKit()
         return ''
-    return 'USB-dongle devices hidden: `brew install hidapi` (and grant Input Monitoring)'
+    except Exception:
+        return 'USB-dongle devices hidden: grant SketchyBar Input Monitoring (Logitech HID++ interface)'
+
+
+def logi_debug():
+    """Print the state of the Logitech USB-dongle battery backend, for troubleshooting."""
+    try:
+        backend = _LogiIOKit()
+    except Exception as error:
+        print(f'IOKit backend failed to initialise: {error!r}')
+        return
+    receivers = backend.enumerate_receivers()
+    print(f'Unifying/Bolt vendor interfaces found: {len(receivers)}')
+    if not receivers:
+        print('(is the dongle plugged in?)')
+        return
+    for index, receiver in enumerate(receivers):
+        device = receiver['device']
+        print(f"receiver {index + 1}: pid=0x{receiver['product_id']:04x}")
+        try:
+            rc = backend.open_rc(device)
+        except Exception as error:
+            rc = None
+            print(f'  open: exception {error!r}')
+        if rc != 0:
+            print(f'  open: IOReturn=0x{rc & 0xFFFFFFFF:08x} (busy or no permission)')
+            continue
+
+        def exchange(dev, feat, sub, params, _h=device, _hid=backend):
+            return _hidpp_exchange(_hid, _h, dev, feat, sub, HIDPP_SEQ, params, timeout_ms=300)
+
+        for slot in range(1, 7):
+            ping = hidpp_ping(exchange, slot)
+            if ping:
+                name = hidpp_device_name(backend, device, slot)
+                battery = hidpp_battery_level(exchange, slot)
+                print(f'  slot {slot}: name={name!r} battery={battery}')
+            else:
+                print(f'  slot {slot}: (no answer)')
+        backend.close(device)
 
 
 # ---- Live system runners ----
@@ -836,4 +899,7 @@ def collect(include_peripherals=True):
 
 
 if __name__ == '__main__':
-    print(json.dumps(collect(include_peripherals=True), indent=2))
+    if len(sys.argv) > 1 and sys.argv[1] == 'logi-debug':
+        logi_debug()
+    else:
+        print(json.dumps(collect(include_peripherals=True), indent=2))

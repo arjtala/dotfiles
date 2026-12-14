@@ -235,7 +235,7 @@ class LogitechHidppTests(unittest.TestCase):
             return power.hidpp_short(dev, feat, sub, seq, params)
 
         responses = {
-            # ping slot 1 and slot 2 (IRoot GetProtocolVersion: feat 0x00, third byte 0x0A)
+            # ping slot 1 and slot 2 (IRoot GetProtocolVersion: dev, feat 0x00, third byte 0x0A)
             (1, 0x00, 0x0A, b'\x00\x00\x55'): short(1, 0, 0, b'\x00\x00\x55'),
             (2, 0x00, 0x0A, b'\x00\x00\x55'): short(2, 0, 0, b'\x00\x00\x55'),
             # slot 1: feature index for 0x1000 -> idx 5, battery 82% charging (status 1)
@@ -255,40 +255,35 @@ class LogitechHidppTests(unittest.TestCase):
                 self.writes = []
                 self.pending = b''
 
-            def open_path(self, path):
-                return 1
+            def open(self, device):
+                return True
 
-            def write(self, handle, data):
-                self.writes.append(data)
-                # key on raw third byte (register reads don't use the seq nibble)
-                self.pending = responses.get((data[1], data[2], data[3], bytes(data[4:7])),
-                                             responses.get((data[1], data[2], data[3]), b''))
+            def write(self, device, report_id, frame):
+                self.writes.append((report_id, frame))
+                # key on raw third byte (register reads don't use the seq nibble); frame[0] is 0x10
+                self.pending = responses.get((frame[1], frame[2], frame[3], bytes(frame[4:7])),
+                                             responses.get((frame[1], frame[2], frame[3]), b''))
                 return 0
 
-            def read(self, handle, timeout_ms=250):
+            def read(self, device, report_id, timeout_ms=250):
                 pending, self.pending = self.pending, b''
                 return pending
 
-            def close(self, handle):
+            def close(self, device):
                 pass
 
             def enumerate_receivers(self):
-                return [{'path': b'/dev/receiver0', 'product_id': 0xC52B}]
+                return [{'device': object(), 'product_id': 0xC52B}]
 
-        devices = power.query_logitech_hidpp_devices(hid=FakeHid())
+        devices = power.query_logitech_hidpp_devices(backend=FakeHid())
         self.assertEqual(
             [(d['name'], d['category'], d['percent'], d['charging']) for d in devices],
             [('MX Ergo', 'mouse', 82, True), ('MX Master 3', 'mouse', 64, False)],
         )
         self.assertTrue(all(d['address'].startswith('logi-hidpp-c52b-') for d in devices))
 
-    def test_no_hidapi_or_no_receivers_returns_empty_and_hint_mentions_brew(self):
-        self.assertEqual(power.query_logitech_hidpp_devices(libpath=None, hid=None, receivers=[]), [])
-        with mock.patch.object(power, '_find_hidapi', return_value=None):
-            hint = power.logitech_hidpp_hint()
-            self.assertIn('brew install hidapi', hint)
-        with mock.patch.object(power, '_find_hidapi', return_value='/opt/homebrew/lib/libhidapi.dylib'):
-            self.assertEqual(power.logitech_hidpp_hint(), '')
+    def test_no_backend_or_no_receivers_returns_empty(self):
+        self.assertEqual(power.query_logitech_hidpp_devices(backend=object(), receivers=[]), [])
 
     def test_dongle_devices_merge_with_bluetooth_devices(self):
         merged = power.merge_devices(

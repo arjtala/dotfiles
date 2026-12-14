@@ -293,7 +293,7 @@ class PopupTests(unittest.TestCase):
 
     def test_popup_registers_agents_so_the_other_popups_close_it(self):
         source = (PLUGINS / 'popup.py').read_text()
-        self.assertIn('TOKENS, TAILSCALE, AGENTS):', source)
+        self.assertIn('TOKENS, TAILSCALE, AGENTS, BATTERY):', source)
 
     def test_render_sets_the_overall_icon(self):
         with mock.patch.object(agents.p, 'bar') as bar:

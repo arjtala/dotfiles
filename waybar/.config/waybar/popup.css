@@ -34,3 +34,6 @@
 #waybar-popup .agent-waiting { color: #fe8019; font-weight: bold; }
 #waybar-popup .agent-working { color: #fabd2f; }
 #waybar-popup .agent-unknown { color: #a89984; }
+#waybar-popup .batt-normal { color: #b8bb26; }
+#waybar-popup .batt-warning { color: #fabd2f; font-weight: bold; }
+#waybar-popup .batt-critical { color: #fb4934; font-weight: bold; }

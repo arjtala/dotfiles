@@ -22,7 +22,7 @@
         "backlight",
         "custom/vpn",
         "custom/tailscale",
-        "battery",
+        "custom/battery",
         "tray"
     ],
     "sway/window": {
@@ -111,23 +111,13 @@
         "icon-size": 10,
         "spacing": 10
     },
-    "battery": {
+    "custom/battery": {
+        "format": "{}",
         "interval": 5,
-        "states": {
-            "warning": 20,
-            "critical": 12
-        },
-        "format": "{icon}  ",
-        "format-charging": " {capacity}%  ",
-        "format-plugged": "  {capacity}%  ",
-        "format-icons": [
-            "",
-            "",
-            "",
-            "",
-            ""
-        ],
-        "format-alt": "{icon} {capacity}% ({time})  "
+        "return-type": "json",
+        "exec": "python3 $HOME/.config/waybar/scripts/battery.py",
+        "on-click": "python3 $HOME/.config/waybar/scripts/popup.py battery",
+        "tooltip": true
     },
     "network": {
         "format": "{icon}",

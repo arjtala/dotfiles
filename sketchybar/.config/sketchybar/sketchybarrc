@@ -154,14 +154,21 @@ sketchybar --add event nowplaying_update \
 
 ##### Right side items (added right-to-left) #####
 
-# Battery — br_green (matches waybar)
+# Battery — charge %, remaining time (or AC on desktops), lightning when charging;
+# click for connected Bluetooth/wireless peripheral batteries (plugins/battery.py).
 sketchybar --add item battery right \
   --set battery \
     icon.color=$BR_GREEN \
     label.color=$BR_GREEN \
-    update_freq=120 \
-    script="$PLUGIN_DIR/battery.sh" \
-  --subscribe battery system_woke power_source_change
+    update_freq=30 \
+    popup.align=right \
+    popup.background.color=$BG1 \
+    popup.background.corner_radius=6 \
+    popup.background.border_width=1 \
+    popup.background.border_color=$BG2 \
+    click_script="$PLUGIN_DIR/battery.py toggle" \
+    script="$PLUGIN_DIR/battery.py update" \
+  --subscribe battery system_woke power_source_change mouse.exited.global
 
 # VPN — br_green when connected, br_red when disconnected
 sketchybar --add item vpn right \

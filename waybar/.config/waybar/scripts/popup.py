@@ -23,6 +23,7 @@ from gi.repository import Gdk, GLib, Gtk, GtkLayerShell, Pango
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agents
+import battery
 import nowplaying
 import tailscale_status
 
@@ -167,6 +168,8 @@ class Popup:
         self.tailscale_error = None
         self.agents = None
         self.agents_loading = False
+        self.power_state = None
+        self.power_loading = False
         self.anchor = None
         self.anchor_x = None
         self.visible_date = datetime.now(CLOCK_TZ).date()
@@ -223,6 +226,7 @@ class Popup:
         GLib.timeout_add_seconds(1, self.media_tick)
         GLib.timeout_add_seconds(5, self.refresh_tailscale)
         GLib.timeout_add_seconds(5, self.refresh_agents)
+        GLib.timeout_add_seconds(10, self.refresh_battery)
 
     def locate_click(self):
         if self.anchor:
@@ -293,6 +297,8 @@ class Popup:
             self.render_tailscale()
         elif self.mode == 'agents':
             self.render_agents()
+        elif self.mode == 'battery':
+            self.render_battery()
         else:
             self.render_prayers()
             if self.data is None and not self.loading:
@@ -382,6 +388,45 @@ class Popup:
         self.agents_loading = False
         self.agents = found
         if self.mode == 'agents':
+            self.render()
+        return False
+
+    def render_battery(self):
+        snap = self.power_state
+        heading = battery.power.headline(snap['host']) if snap is not None else 'Power · Loading…'
+        self.content.pack_start(label(heading, 'heading'), False, False, 0)
+        devices = snap.get('devices') or [] if snap is not None else []
+        if devices:
+            grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+            for index, (glyph, name, pct_str, state) in enumerate(map(battery.device_row, devices)):
+                icon_lbl = label(glyph, 'muted')
+                name_lbl = label(name)
+                name_lbl.set_hexpand(True)
+                name_lbl.set_max_width_chars(26)
+                name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                pct_lbl = label(pct_str, 'batt-' + state, 1)
+                grid.attach(icon_lbl, 0, index, 1, 1)
+                grid.attach(name_lbl, 1, index, 1, 1)
+                grid.attach(pct_lbl, 2, index, 1, 1)
+            self.content.pack_start(grid, False, False, 0)
+        elif snap is not None:
+            self.content.pack_start(label('No Bluetooth batteries', 'muted'), False, False, 0)
+        if snap is None:
+            self.refresh_battery()
+
+    def refresh_battery(self):
+        if self.mode != 'battery' or self.power_loading:
+            return True
+        self.power_loading = True
+        def worker():
+            GLib.idle_add(self.battery_loaded, battery.power.collect(include_peripherals=True))
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def battery_loaded(self, snap):
+        self.power_loading = False
+        self.power_state = snap
+        if self.mode == 'battery':
             self.render()
         return False
 
@@ -573,7 +618,7 @@ class Popup:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['calendar', 'prayers', 'nowplaying', 'tailscale', 'agents'])
+    parser.add_argument('mode', choices=['calendar', 'prayers', 'nowplaying', 'tailscale', 'agents', 'battery'])
     parser.add_argument('--bar-height', type=int, default=31)
     args = parser.parse_args()
     runtime = Path(os.environ['XDG_RUNTIME_DIR'])
@@ -600,7 +645,7 @@ def main():
         popup = Popup(args.mode, args.bar_height)
         def receive(*_):
             mode = server.recv(32).decode()
-            if mode in ('calendar', 'prayers', 'nowplaying', 'tailscale', 'agents'):
+            if mode in ('calendar', 'prayers', 'nowplaying', 'tailscale', 'agents', 'battery'):
                 popup.command(mode)
             return True
         GLib.io_add_watch(server.fileno(), GLib.IO_IN, receive)

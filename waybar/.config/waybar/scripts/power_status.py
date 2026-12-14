@@ -1,0 +1,1 @@
+../../../../sketchybar/.config/sketchybar/plugins/power_status.py

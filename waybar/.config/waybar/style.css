@@ -32,6 +32,7 @@
 }
 
 #battery,
+#custom-battery,
 #cpu,
 #disk,
 #memory,
@@ -82,15 +83,18 @@
     color: @br_orange;
 }
 
-#battery {
+#battery,
+#custom-battery {
     color: @br_green;
 }
 
-#battery.warning {
+#battery.warning,
+#custom-battery.warning {
     color: @br_yellow;
 }
 
-#battery.critical {
+#battery.critical,
+#custom-battery.critical {
     color: @br_red;
 }
 

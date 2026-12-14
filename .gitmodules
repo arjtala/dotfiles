@@ -3,11 +3,6 @@
 	url = git@github.com:arjtala/dotfiles_emacs.git
 	branch = simplify
 
-[submodule "alacritty/.config/alacritty/themes"]
-	path = alacritty/.config/alacritty/themes
-	url = https://github.com/alacritty/alacritty-theme
-	branch = master
-
 [submodule "zsh/.zsh/pure"]
 	path = zsh/.zsh/pure
 	url = https://github.com/sindresorhus/pure

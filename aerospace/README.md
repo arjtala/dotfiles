@@ -1,11 +1,11 @@
 # AeroSpace keybindings
 
-Tiling WM for macOS. This config mirrors the sway/i3 scheme: `Cmd` plays the
-role of i3's `$super`, except on keys that macOS reserves for system
+Tiling WM for macOS. This config mirrors the sway scheme: `Cmd` plays the
+role of sway's `$super`, except on keys that macOS reserves for system
 shortcuts (`v`/`z`/`x`/`a`/`Space`/`r`), which use `Cmd+Ctrl` instead.
 `Option` is left free for Emacs `Meta`.
 
-See also: [sway/README.md](../sway/README.md), [i3/README.md](../i3/README.md).
+See also: [sway/README.md](../sway/README.md).
 
 ## Focus
 

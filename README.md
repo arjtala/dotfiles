@@ -7,12 +7,11 @@ README:
 | --- | --- |
 | AeroSpace (macOS tiling WM) | [aerospace/README.md](aerospace/README.md) |
 | sway (Linux/Wayland tiling WM) | [sway/README.md](sway/README.md) |
-| i3 (Linux/X11 tiling WM) | [i3/README.md](i3/README.md) |
 | tmux | [tmux/README.md](tmux/README.md) |
 | Emacs | [emacs/.config/emacs/README.md](emacs/.config/emacs/README.md) (submodule) |
 | Pi (coding agent) | [pi/README.md](pi/README.md) |
 
-AeroSpace, sway, and i3 share the same window-management scheme so muscle
+AeroSpace and sway share the same window-management scheme so muscle
 memory carries across platforms — see each file for the small deltas.
 
 ## Branches
@@ -59,7 +58,7 @@ private. On macOS, install [Homebrew](https://brew.sh) first.
 3. Clones `oh-my-zsh` into `~/.oh-my-zsh` if missing (directly, so its
    installer does not replace `.zshrc`).
 4. Links packages into `$HOME` with GNU Stow:
-   - **macOS:** `zsh tmux emacs ghostty pi aerospace sketchybar spotify-player`
+   - **macOS:** `zsh tmux emacs ghostty pi aerospace sketchybar`
    - **Linux:** `zsh tmux emacs ghostty pi sway waybar rofi way-shell gtk3 gtk4 Thunar`
 
    Pass package names to link a different set, e.g. `./setup zsh tmux`.
@@ -127,9 +126,7 @@ end or been paused for ten minutes (macOS keeps the last thing played in Now
 Playing for as long as its app runs). It reads macOS's Now Playing with
 [media-control](https://github.com/ungive/media-control) (`brew install
 media-control`), whose stream reports every change, so nothing polls. The Emacs
-mode line shows the same, from `my-nowplaying.el`. spotify_player reports to Now
-Playing because its config, the `spotify-player` package, turns on
-`enable_media_control`.
+mode line shows the same, from `my-nowplaying.el`.
 
 The Tokens item shows Apple Claude Code's spend meter, as Claude Code's status
 line does: today's spend and the share of the budget, going from green through

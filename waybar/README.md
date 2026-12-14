@@ -11,7 +11,6 @@ On Sway, a zero-distance cursor command refreshes pointer focus without moving
 the cursor. Other compositors may require pointer motion to deliver the event.
 If pointer location is unavailable (for example, a keyboard-only launch),
 the popup retains its last position or defaults to bottom center.
-Both the Sway and dwl Waybar configurations use the shared helper.
 
 Requires Python 3, PyGObject, GTK3, gtk-layer-shell, and Playerctl with introspection support.
 The helper runs only while a popup is open. Its private socket and launch lock

@@ -18,8 +18,8 @@ brew "zsh"
 brew "bash"                        # /opt/homebrew/bin/bash 5.x for scripts that need declare -g etc.
 brew "fzf"
 brew "stow"
-brew "coreutils"                   # gls used by bash/.aliases
-brew "gnu-sed"                     # gsed used by bash/.aliases
+brew "coreutils"                   # GNU tools as gls, gdate, ...
+brew "gnu-sed"                     # GNU sed as gsed
 
 # tmux + plugin deps
 brew "tmux"
@@ -49,7 +49,6 @@ brew "gh"
 # Status bar / dock stack
 brew "sketchybar"
 brew "media-control"               # Now Playing, for the SketchyBar item and Emacs
-brew "spotify_player"              # Spotify client; config is the spotify-player package
 
 # Window manager + terminal
 cask "nikitabobko/tap/aerospace"

@@ -1,10 +1,9 @@
 # sway keybindings
 
-Tiling Wayland compositor for Linux. Mirrors the AeroSpace / i3 scheme —
+Tiling Wayland compositor for Linux. Mirrors the AeroSpace scheme —
 same mod-key layout so muscle memory carries across machines.
 
-See also: [aerospace/README.md](../aerospace/README.md),
-[i3/README.md](../i3/README.md).
+See also: [aerospace/README.md](../aerospace/README.md).
 
 `$super` = `Mod4` (the Super / Windows / Cmd key).
 

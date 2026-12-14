@@ -831,6 +831,18 @@ def logi_debug():
     if not receivers:
         print('(is the dongle plugged in?)')
         return
+def logi_debug():
+    """Print the state of the Logitech USB-dongle battery backend, for troubleshooting."""
+    try:
+        backend = _LogiIOKit()
+    except Exception as error:
+        print(f'IOKit backend failed to initialise: {error!r}')
+        return
+    receivers = backend.enumerate_receivers()
+    print(f'Unifying/Bolt vendor interfaces found: {len(receivers)}')
+    if not receivers:
+        print('(is the dongle plugged in?)')
+        return
     for index, receiver in enumerate(receivers):
         device = receiver['device']
         print(f"receiver {index + 1}: pid=0x{receiver['product_id']:04x}")
@@ -843,17 +855,29 @@ def logi_debug():
             print(f'  open: IOReturn=0x{rc & 0xFFFFFFFF:08x} (busy or no permission)')
             continue
 
-        def exchange(dev, feat, sub, params, _h=device, _hid=backend):
-            return _hidpp_exchange(_hid, _h, dev, feat, sub, HIDPP_SEQ, params, timeout_ms=300)
+        def probe_slot(slot):
+            request = hidpp_short(slot, 0x00, 0x00, HIDPP_SEQ, [0x00, 0x00, 0x55])
+            wrc = backend.write(device, HIDPP_REPORT_SHORT, request)
+            print(f'  slot {slot}: write rc=0x{wrc & 0xFFFFFFFF:08x}', end='')
+            if wrc != 0:
+                print(' (write failed -- seized by Logi Options+ agent? quit it and retry)')
+                return
+            deadline = time.monotonic() + 0.8
+            seen = []
+            while time.monotonic() < deadline:
+                frame = backend.read(device, HIDPP_REPORT_SHORT, 300)
+                if not frame:
+                    continue
+                seen.append(frame.hex())
+                parsed = parse_hidpp_frame(frame)
+                if parsed and parsed['dev'] == slot and parsed['feat'] == 0x00 and \
+                        parsed['sub'] == 0x00 and parsed['seq'] == HIDPP_SEQ and not parsed['error']:
+                    print(' ping OK')
+                    return
+            print(f' no answer' + (f' (raw frames: {seen})' if seen else ''))
 
         for slot in range(1, 7):
-            ping = hidpp_ping(exchange, slot)
-            if ping:
-                name = hidpp_device_name(backend, device, slot)
-                battery = hidpp_battery_level(exchange, slot)
-                print(f'  slot {slot}: name={name!r} battery={battery}')
-            else:
-                print(f'  slot {slot}: (no answer)')
+            probe_slot(slot)
         backend.close(device)
 
 
